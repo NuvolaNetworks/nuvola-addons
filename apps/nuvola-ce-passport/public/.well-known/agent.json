@@ -1,0 +1,145 @@
+{
+  "name": "Multi-State Lateral & Out-of-State CE Passport",
+  "slug": "nuvola-ce-passport",
+  "description": "Nuvola Academy Add-on that maps completed Classen-Buck / Nuvola Academy and TCOLE peace officer continuing education courses against 10 target state POST reciprocity rules (MO, OK, AR, LA, NM, CO, FL, GA, TN, AZ) and assembles officer-approved POST credit filing packets.",
+  "version": "1.0.0",
+  "product_shape": "hybrid",
+  "ecosystem": "nuvola",
+  "pricing": {
+    "summary": "$9/mo member · $29 one-time filing packet",
+    "currency": "USD",
+    "plans": [
+      {
+        "id": "member_monthly",
+        "name": "Multi-State CE Passport Member",
+        "amount_usd": 9,
+        "interval": "month",
+        "description": "Unlimited 10-state POST reciprocity crosswalks, missing-topic alerts, and officer-approved filing packets."
+      },
+      {
+        "id": "single_filing_packet",
+        "name": "One-Time State POST Filing Packet",
+        "amount_usd": 29,
+        "interval": "one_time",
+        "description": "Complete state POST reciprocity cover sheet, syllabus crosswalk, agency signature package, and downloadable Markdown + JSON packet."
+      }
+    ],
+    "billing_channel": "Nuvola Academy /addons Stripe Checkout (80/20 payout ledger)"
+  },
+  "capabilities": [
+    "10-state POST CE reciprocity crosswalk (MO, OK, AR, LA, NM, CO, FL, GA, TN, AZ)",
+    "IADLEST National Certification Program (NCP), Out-of-State Credit Filing, Agency-Head Approval, and Direct POST Approval route matching",
+    "Automatic Texas-only statutory course exclusion & mandatory topic gap warnings",
+    "Structured POST credit filing packet generation (cover sheet, syllabus crosswalk, signature blocks, submission checklist, Markdown + JSON export)",
+    "Human-in-the-loop Officer Approval Queue with immutable SHA-256 audit receipts (never auto-files)",
+    "Signed RFC 7519 HS256 Nuvola Academy SSO launch & scoped JSON-RPC 2.0 MCP server"
+  ],
+  "mcp_endpoint": "/api/nuvola/mcp",
+  "mcp_tools": [
+    {
+      "name": "check_state_reciprocity",
+      "description": "Maps completed Nuvola/TCOLE courses against target state POST rules (MO, OK, AR, LA, NM, CO, FL, GA, TN, AZ), approval routes, transferable hours, and missing mandatory topics.",
+      "required_scopes": ["members.read", "courses.read"],
+      "input_schema": {
+        "type": "object",
+        "required": ["targetState"],
+        "properties": {
+          "targetState": {
+            "type": "string",
+            "enum": ["MO", "OK", "AR", "LA", "NM", "CO", "FL", "GA", "TN", "AZ"]
+          },
+          "memberId": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "assemble_post_packet",
+      "description": "Assembles a structured state POST credit filing packet (cover sheet, syllabus crosswalk, hour totals, agency signatures, submission checklist, Markdown + JSON) and parks it in the Officer Approval Queue without auto-filing.",
+      "required_scopes": ["members.read", "courses.read", "compliance.read"],
+      "input_schema": {
+        "type": "object",
+        "required": ["targetState"],
+        "properties": {
+          "targetState": {
+            "type": "string",
+            "enum": ["MO", "OK", "AR", "LA", "NM", "CO", "FL", "GA", "TN", "AZ"]
+          },
+          "targetAgency": { "type": "string" },
+          "approvalRoute": {
+            "type": "string",
+            "enum": [
+              "out_of_state_filing",
+              "agency_head_approval",
+              "iadlest_ncp",
+              "direct_post_approval"
+            ]
+          },
+          "pricingTier": {
+            "type": "string",
+            "enum": ["$9/mo member", "$29 one-time filing packet"]
+          }
+        }
+      }
+    },
+    {
+      "name": "list_filing_packets",
+      "description": "Lists saved, queued, approved, and submitted state POST reciprocity filing packets and statuses.",
+      "required_scopes": ["members.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "targetState": {
+            "type": "string",
+            "enum": ["MO", "OK", "AR", "LA", "NM", "CO", "FL", "GA", "TN", "AZ"]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "awaiting_officer_approval",
+              "submitted",
+              "revision_requested"
+            ]
+          },
+          "memberId": { "type": "string" }
+        }
+      }
+    }
+  ],
+  "auth_contract": {
+    "protocol": "RFC 7519 HS256 JWT (Nuvola Academy Add-on Contract)",
+    "signing_secret_env": "NUVOLA_PLUGIN_SIGNING_SECRET",
+    "launch_purpose": "nuvola:plugin:launch",
+    "call_purpose": "nuvola:plugin:call",
+    "session_purpose": "nuvola:addon:session",
+    "session_cookie": "nuvola_addon_session",
+    "sso_launch_url": "/nuvola/launch?token=<signed_hs256_launch_jwt>",
+    "mcp_auth_header": "Authorization: Bearer <signed_hs256_call_jwt>",
+    "scope_enforcement": "HTTP 403 JSON-RPC error (-32003) when granted scopes do not satisfy required tool scopes"
+  },
+  "governance_rails": {
+    "human_approval_required": true,
+    "auto_filing_prohibited": true,
+    "approval_queue_endpoint": "/api/approvals",
+    "receipt_hashing": "SHA-256 immutable receipt digest (rcpt_*) emitted on every certificate log, packet assembly, and officer sign-off",
+    "policy": "AI agents and MCP callers may analyze reciprocity and assemble draft POST filing packets, but all external POST board submissions are parked in the Officer Approval Queue until explicitly signed by the peace officer."
+  },
+  "entrypoints": {
+    "web_ui": "/",
+    "nuvola_sso_launch": "/nuvola/launch",
+    "nuvola_sso_exchange_api": "/api/nuvola/launch",
+    "mcp_jsonrpc": "/api/nuvola/mcp",
+    "health": "/api/health",
+    "reciprocity_api": "/api/reciprocity",
+    "packets_api": "/api/packets",
+    "approvals_api": "/api/approvals",
+    "session_api": "/api/session",
+    "llms_txt": "/llms.txt",
+    "agent_context": "/agent-context.md"
+  },
+  "ecosystem_links": {
+    "nuvola_addons": "https://classen.nuvolaacademy.com/addons",
+    "amos_home": "https://amoslabs.com",
+    "amos_marketplace": "https://marketplace.amoslabs.com",
+    "amos_whitepaper": "https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md"
+  }
+}

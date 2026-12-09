@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.0.0",
+  "name": "Roll-Call Briefing & Shift Training Generator",
+  "slug": "nuvola-roll-call",
+  "version": "1.0.0",
+  "description": "In-platform Nuvola Academy Add-on for Patrol Sergeants, Field Training Officers (FTOs), and Training Coordinators to generate, approve, print, and track 5-minute law enforcement roll-call briefings on legislative updates, TCOLE mandated topics, and policy refreshers — complete with 3-question shift sign-off quizzes and downloadable TCOLE attendance rosters.",
+  "product_shape": "nuvola-addon",
+  "ecosystem": "nuvola",
+  "target_buyers": [
+    "Patrol Sergeants",
+    "Field Training Officers (FTOs)",
+    "Law Enforcement Training Coordinators"
+  ],
+  "pricing": {
+    "currency": "USD",
+    "summary": "$29/mo supervisor · $79/mo department",
+    "billing_channel": "Nuvola Academy /addons Stripe Checkout",
+    "revenue_split": "80% developer / 20% Nuvola platform ledger",
+    "plans": [
+      {
+        "id": "supervisor_monthly",
+        "name": "Supervisor",
+        "price_monthly_usd": 29,
+        "entitlements": [
+          "Unlimited 5-minute roll-call briefing generation",
+          "Printable supervisor scripts & 3-question shift sign-off checks",
+          "CSV & Markdown shift attendance roster exports"
+        ]
+      },
+      {
+        "id": "department_monthly",
+        "name": "Department",
+        "price_monthly_usd": 79,
+        "entitlements": [
+          "All patrol shifts & FTO squads across one agency",
+          "Multi-supervisor Approval Queue & immutable AMOS audit receipt log",
+          "Scoped Nuvola MCP tool automation for LMS course & roster sync"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    "5-minute law enforcement roll-call briefing library (legislative updates, use of force, search & seizure, crisis intervention, de-escalation, officer wellness)",
+    "Structured AI roll-call card generator with statutory citations, 60-second scenario prompts, and 3-question comprehension checks",
+    "Human-in-the-loop Supervisor Approval Queue gating squad distribution with audit receipts",
+    "Officer badge/name shift sign-off quiz grading and CSV/Markdown/print attendance roster export",
+    "RFC 7519 HS256 Nuvola SSO launch handshake and scoped JSON-RPC 2.0 MCP tool server"
+  ],
+  "mcp_endpoint": "/api/nuvola/mcp",
+  "mcp_tools": [
+    {
+      "name": "list_roll_call_briefings",
+      "description": "Lists active 5-minute shift briefings filtered by topic (legislative_update, use_of_force, search_seizure, crisis_intervention, de_escalation, officer_wellness) and status.",
+      "required_scopes": ["courses.read"],
+      "human_approval_required": false
+    },
+    {
+      "name": "generate_shift_briefing",
+      "description": "Generates a structured 5-minute roll-call briefing card (talking points, statutory citations, supervisor discussion prompt, 3-question sign-off quiz) and parks publishing to shift squads in pending_approval.",
+      "required_scopes": ["courses.read", "member_data.write"],
+      "human_approval_required": true
+    },
+    {
+      "name": "record_shift_attendance",
+      "description": "Records officer badge/name sign-off and 3-question quiz completion for a shift briefing and returns an immutable shift attendance receipt and updated roster summary.",
+      "required_scopes": ["members.read", "member_data.write"],
+      "human_approval_required": false
+    }
+  ],
+  "auth_contract": {
+    "protocol": "Nuvola Academy Plugin HS256 JWT (RFC 7519)",
+    "signing_secret_env": "NUVOLA_PLUGIN_SIGNING_SECRET",
+    "launch_purpose": "nuvola:plugin:launch",
+    "call_purpose": "nuvola:plugin:call",
+    "session_purpose": "nuvola:addon:session",
+    "session_cookie": "nuvola_addon_session",
+    "launch_endpoint": "/nuvola/launch",
+    "launch_exchange_api": "/api/nuvola/launch",
+    "mcp_auth_header": "Authorization: Bearer <nuvola:plugin:call HS256 JWT>",
+    "required_scopes": ["courses.read", "members.read", "member_data.write"]
+  },
+  "governance_rails": {
+    "human_in_the_loop": true,
+    "approval_required_actions": [
+      "Publishing AI- or MCP-generated roll-call briefings to patrol squads (parked in pending_approval until Sergeant/Training Coordinator clicks Approve for Roll Call)"
+    ],
+    "auto_logged_actions": [
+      "Briefing generation drafts",
+      "Supervisor approval and archive decisions",
+      "Officer badge sign-off and 3-question quiz grading",
+      "Scoped MCP tool invocations"
+    ],
+    "receipt_format": "rcpt_<prefix>_<8char> immutable audit log entries"
+  },
+  "entrypoints": {
+    "web_ui": "/",
+    "nuvola_sso_launch": "/nuvola/launch",
+    "nuvola_sso_exchange_api": "/api/nuvola/launch",
+    "session_api": "/api/nuvola/session",
+    "mcp_jsonrpc": "/api/nuvola/mcp",
+    "briefings_api": "/api/briefings",
+    "approval_api": "/api/briefings/:id/approve",
+    "attendance_api": "/api/briefings/attendance",
+    "health": "/api/health",
+    "llms_txt": "/llms.txt",
+    "agent_context": "/agent-context.md"
+  },
+  "ecosystem_links": {
+    "nuvola_addons": "https://classen.nuvolaacademy.com/addons",
+    "amos_labs": "https://amoslabs.com",
+    "amos_marketplace": "https://marketplace.amoslabs.com",
+    "amos_whitepaper": "https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md"
+  }
+}

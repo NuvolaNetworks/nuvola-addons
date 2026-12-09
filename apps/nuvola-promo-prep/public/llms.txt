@@ -1,0 +1,28 @@
+# nuvola-promo-prep — Promotional Exam & Sergeant/Detective Prep Coach
+
+> Hybrid Nuvola Academy Add-on + AMOS ECS micro-business helping Texas peace officers (Classen-Buck, CLEAT, AACOG, Lubbock PD) prepare for Sergeant, Lieutenant, Detective, and TCOLE Proficiency promotional exams.
+
+## Pricing & Distribution
+- **Pricing:** $19/mo member · $79/mo agency
+- **Distribution:** Nuvola Academy `/addons` Stripe Checkout (80/20 payout ledger)
+- **Live Portal:** https://classen.nuvolaacademy.com/addons
+- **Product Shape:** `hybrid` (standalone Next.js 16 study UI + signed HS256 Nuvola SSO + scoped JSON-RPC 2.0 MCP tools)
+
+## Key Endpoints
+- `/` — Interactive Promotional Exam Coach (Rank Track Selector, 5-Domain Readiness Radar, Timed Practice Exam Runner, Oral-Board Scenario Drill, AMOS Governance Queue)
+- `/nuvola/launch?nuvola_token=<jwt>` — Signed HS256 Nuvola SSO launch handoff (exchanges token via `POST /api/nuvola/launch`, sets `HttpOnly` `nuvola_addon_session` cookie)
+- `/api/health` — Service health probe (`{ ok: true, service: "nuvola-promo-prep", version: "1.0.0", product_shape: "hybrid", ecosystem: "nuvola" }`)
+- `/api/nuvola/mcp` — JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) protected by HS256 `nuvola:plugin:call` Bearer JWT and strict scope enforcement
+- `/api/quizzes/generate` & `/api/quizzes/grade` — Timed Texas statutory exam generation and live grading with Penal Code / CCP / SCOTUS rationales
+- `/api/oral-board` — Assessment-center oral-board scenarios & 5-dimension rubric tracking
+- `/api/governance` — Human-in-the-loop Approval Queue & SHA-256 Audit Receipt Log
+
+## MCP Tools (`/api/nuvola/mcp`)
+1. `get_promo_readiness` — scopes: `["members.read", "courses.read"]`
+2. `generate_mock_quiz` — scopes: `["courses.read"]`
+3. `record_exam_attempt` — scopes: `["courses.read", "member_data.write"]`
+
+## Machine-Readable Docs
+- Agent Card: `/.well-known/agent.json`
+- Full Operational Runbook: `/agent-context.md`
+- AMOS Ecosystem: https://amoslabs.com | https://marketplace.amoslabs.com

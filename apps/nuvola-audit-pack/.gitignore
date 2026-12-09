@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+build/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Misc
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store
+npm-debug.log*

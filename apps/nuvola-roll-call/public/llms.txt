@@ -1,0 +1,30 @@
+# Roll-Call Briefing & Shift Training Generator (nuvola-roll-call)
+
+> Fast 5-minute law enforcement roll-call briefings on legislative updates, TCOLE mandated topics, and policy refreshers — complete with 3-question shift sign-off quizzes, Sergeant approval gating, and printable attendance rosters.
+
+## Product Summary
+- **Slug:** `nuvola-roll-call`
+- **Product Shape:** `nuvola-addon` (Nuvola Academy Add-on hosted on AMOS ECS)
+- **Ecosystem:** `nuvola` (sold via Nuvola Academy `/addons` Stripe Checkout with 80/20 payout ledger)
+- **Pricing:** `$29/mo supervisor · $79/mo department`
+- **Target Buyers:** Patrol Sergeants, Field Training Officers (FTOs), and Training Coordinators
+
+## Core Capabilities
+1. **Shift Briefing Library & Generator (`/`, `GET/POST /api/briefings`):** Pre-seeded 5-minute briefings (Texas Legislative Update: Traffic Stops, Crisis Intervention De-Escalation, Body-Worn Camera Policy, Warrantless Vehicle Searches, Officer Wellness Check-In, Use of Force Duty to Intervene) plus structured AI briefing builder.
+2. **Printable 5-Minute Roll-Call Card & 3-Question Sign-Off Quiz (`POST /api/briefings/attendance`):** Print-friendly supervisor script (`window.print()`) paired with interactive officer badge/name sign-off and instant 3-question quiz grading, updating CSV and Markdown TCOLE attendance rosters.
+3. **Supervisor Approval Queue & Audit Receipt Log (`POST /api/briefings/:id/approve`):** AI- and MCP-generated briefings stay in `pending_approval` until a Sergeant or Training Coordinator approves them for patrol roll call, emitting an immutable `rcpt_*` audit receipt.
+4. **Nuvola Academy HS256 SSO & Scoped MCP Server (`/nuvola/launch`, `/api/nuvola/mcp`):** RFC 7519 HS256 JWT verification (`nuvola:plugin:launch`, `nuvola:plugin:call`, `nuvola:addon:session`) and 3 scoped JSON-RPC 2.0 MCP tools.
+
+## MCP Tools (`/api/nuvola/mcp`)
+- `list_roll_call_briefings` — Scopes: `["courses.read"]`
+- `generate_shift_briefing` — Scopes: `["courses.read", "member_data.write"]` (parks output in `pending_approval`)
+- `record_shift_attendance` — Scopes: `["members.read", "member_data.write"]`
+
+## Machine-Readable Discovery & Links
+- Agent Card: `/.well-known/agent.json`
+- Full Operational Runbook: `/agent-context.md`
+- Health Check: `/api/health`
+- Nuvola Academy Add-ons: https://classen.nuvolaacademy.com/addons
+- AMOS Labs: https://amoslabs.com
+- AMOS Marketplace: https://marketplace.amoslabs.com
+- AMOS Whitepaper: https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md

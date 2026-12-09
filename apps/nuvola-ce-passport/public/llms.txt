@@ -1,0 +1,35 @@
+# Multi-State Lateral & Out-of-State CE Passport (`nuvola-ce-passport`)
+
+> Nuvola Academy Add-on micro-business for peace officers licensed in multiple states, lateral transfers relocating across state lines, and out-of-state officers taking Classen-Buck / Nuvola Academy courses who need POST credit reciprocity and submission packets.
+
+## Overview
+- **Slug:** `nuvola-ce-passport`
+- **Product Shape:** `hybrid` (standalone Next.js 16 UI + Nuvola Academy HS256 SSO + scoped JSON-RPC 2.0 MCP server)
+- **Ecosystem:** `nuvola` (hosted on AMOS ECS; sold via Nuvola Academy `/addons` Stripe Checkout with 80/20 payout ledger)
+- **Pricing:** `$9/mo member · $29 one-time filing packet`
+- **Supported Target States (10):** `MO`, `OK`, `AR`, `LA`, `NM`, `CO`, `FL`, `GA`, `TN`, `AZ`
+
+## Key Endpoints
+- `GET /` — Interactive 10-state POST Reciprocity Explorer, Certificate Crosswalk, 1-Click Packet Generator, Officer Approval Queue & Immutable Receipt Log
+- `GET /nuvola/launch?token=<jwt>` — Exchanges signed `nuvola:plugin:launch` HS256 JWT for `httpOnly` `nuvola_addon_session` cookie
+- `POST /api/nuvola/mcp` — Scoped JSON-RPC 2.0 MCP endpoint (`Authorization: Bearer <nuvola:plugin:call JWT>`)
+- `GET /api/health` — Service health & metadata (`{ ok: true, service: "nuvola-ce-passport" }`)
+- `GET /api/reciprocity?state=MO` — Reciprocity analysis & 10-state readiness matrix
+- `GET|POST /api/packets` — List/add completed certificates and assemble POST filing packets
+- `GET|POST /api/approvals` — Officer sign-off queue and immutable SHA-256 receipt emission
+
+## MCP Tools (`/api/nuvola/mcp`)
+1. `check_state_reciprocity` (`scopes: ["members.read", "courses.read"]`) — Crosswalks Nuvola/TCOLE courses against target state POST rules & topic gaps.
+2. `assemble_post_packet` (`scopes: ["members.read", "courses.read", "compliance.read"]`) — Generates cover sheet, crosswalk, signatures, checklist, Markdown + JSON and parks submission in the Officer Approval Queue (never auto-files).
+3. `list_filing_packets` (`scopes: ["members.read"]`) — Lists saved, queued, approved, and submitted filing packets.
+
+## Governance Rule
+AI tools NEVER auto-submit continuing education packets to a state POST board. Every assembled filing packet is parked in `awaiting_officer_approval` until the officer explicitly reviews and signs off, generating an immutable `rcpt_*` SHA-256 receipt.
+
+## Agent & Ecosystem Links
+- Agent Card: `/.well-known/agent.json`
+- Full Agent Runbook: `/agent-context.md`
+- Nuvola Academy Add-ons: https://classen.nuvolaacademy.com/addons
+- AMOS Labs: https://amoslabs.com
+- AMOS Marketplace: https://marketplace.amoslabs.com
+- AMOS Whitepaper: https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md

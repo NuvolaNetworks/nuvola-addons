@@ -1,0 +1,93 @@
+{
+  "name": "Chief & Training Coordinator Audit Pack",
+  "slug": "nuvola-audit-pack",
+  "description": "In-platform Nuvola Academy Add-on for Police Chiefs, Sheriffs, and Training Coordinators delivering 1-click TCOLE & State POST inspection readiness binders, sworn officer cycle compliance tracking, and human-approved compliance nudges.",
+  "version": "1.0.0",
+  "product_shape": "nuvola-addon",
+  "ecosystem": "nuvola",
+  "pricing": {
+    "model": "subscription",
+    "amount_usd": 49,
+    "interval": "month",
+    "unit": "per_agency",
+    "display": "$49/mo per agency",
+    "checkout_channel": "https://classen.nuvolaacademy.com/addons",
+    "revenue_split": {
+      "creator_pct": 80,
+      "platform_pct": 20,
+      "settlement": "Nuvola Academy Stripe Checkout 80/20 payout ledger"
+    }
+  },
+  "target_buyers": [
+    "Police Chiefs",
+    "County Sheriffs",
+    "Law Enforcement Training Coordinators",
+    "Regional Police Academies (TCOLE / State POST)"
+  ],
+  "capabilities": [
+    "Agency TCOLE & State POST training unit compliance readiness telemetry",
+    "Sworn officer roster tracking across Patrol, CID, and Admin divisions",
+    "Mandated statutory course gap tracking (Cultural Diversity #3939, Special Investigative Topics #3232, CIT #1850, Legislative Update #3188, Civilian Interaction #30418)",
+    "1-click print-ready and downloadable Markdown/JSON TCOLE Inspection Readiness Binder with SHA-256 integrity sealing",
+    "Human-in-the-loop Training Coordinator Approval Queue for officer compliance nudges (zero auto-send)",
+    "Immutable SHA-256 audit receipt log for every binder export, course verification, and dispatched reminder"
+  ],
+  "mcp_endpoint": "/api/nuvola/mcp",
+  "mcp_tools": [
+    {
+      "name": "get_agency_compliance_summary",
+      "description": "Returns agency TCOLE cycle readiness %, officer breakdown (compliant, at_risk, non_compliant), total missing hours, and missing mandated courses.",
+      "required_scopes": ["members.read", "compliance.read"],
+      "read_only": true
+    },
+    {
+      "name": "generate_inspection_binder",
+      "description": "Compiles a structured TCOLE/State POST Inspection Binder JSON + Markdown summary with officer PID/roster verification checklist, completion receipts, and remediation plan.",
+      "required_scopes": ["members.read", "compliance.read", "courses.read"],
+      "read_only": true
+    },
+    {
+      "name": "draft_officer_nudge",
+      "description": "Drafts a compliance reminder email for an officer behind on cycle hours and parks it in the Training Coordinator Approval Queue (pending_approval). Never auto-sends.",
+      "required_scopes": ["members.read", "compliance.read"],
+      "read_only": false,
+      "requires_human_approval": true
+    }
+  ],
+  "auth_contract": {
+    "protocol": "Nuvola Academy Plugin Protocol (RFC 7519 HS256 JWT)",
+    "signing_algorithm": "HS256",
+    "secret_env": "NUVOLA_PLUGIN_SIGNING_SECRET",
+    "launch_purpose": "nuvola:plugin:launch",
+    "launch_entrypoint": "/nuvola/launch",
+    "launch_exchange_endpoint": "/api/nuvola/launch",
+    "session_purpose": "nuvola:addon:session",
+    "session_cookie": "nuvola_addon_session",
+    "session_cookie_attributes": ["HttpOnly", "SameSite=Lax", "Path=/"],
+    "mcp_call_purpose": "nuvola:plugin:call",
+    "mcp_auth_header": "Authorization: Bearer <HS256 JWT>",
+    "scope_enforcement": "Strict per-tool hasScopes(granted, required); returns HTTP 403 JSON-RPC -32003 on missing scopes."
+  },
+  "governance_rails": {
+    "auto_send_emails": false,
+    "consequential_action_policy": "All officer compliance nudges drafted by UI or MCP agents enter status=pending_approval and require explicit Training Coordinator approval before dispatch.",
+    "audit_trail": "Every binder export, course verification, draft, approval, and dismissal records a SHA-256 hashed immutable receipt.",
+    "demo_mode_isolation": "Direct visits without a verified nuvola_addon_session cookie enter Preview / Demo Agency Mode with synthetic Texas TCOLE rosters."
+  },
+  "entrypoints": {
+    "ui": "/",
+    "nuvola_sso_launch": "/nuvola/launch",
+    "nuvola_sso_exchange_api": "/api/nuvola/launch",
+    "mcp_jsonrpc": "/api/nuvola/mcp",
+    "health": "/api/health",
+    "agent_card": "/.well-known/agent.json",
+    "llms_txt": "/llms.txt",
+    "agent_context": "/agent-context.md"
+  },
+  "ecosystem_links": {
+    "amos_labs": "https://amoslabs.com",
+    "amos_marketplace": "https://marketplace.amoslabs.com",
+    "amos_whitepaper": "https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md",
+    "nuvola_addons": "https://classen.nuvolaacademy.com/addons"
+  }
+}

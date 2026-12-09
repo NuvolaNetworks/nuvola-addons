@@ -1,0 +1,85 @@
+{
+  "name": "Instructor Course Studio & Demand Radar",
+  "slug": "nuvola-instructor-studio",
+  "description": "AI-assisted TCOLE/POST continuing-education authoring studio and live catalog demand radar for Nuvola Academy instructors and Instructor Revenue Pool subject-matter experts (SMEs).",
+  "version": "1.0.0",
+  "product_shape": "hybrid",
+  "ecosystem": "nuvola",
+  "target_buyer": "Law enforcement subject-matter experts (SMEs) and TCOLE/POST instructors building continuing-education courses for the Nuvola Instructor Revenue Pool (15% revenue share + expert review bounties).",
+  "pricing": {
+    "summary": "$19/mo instructor · Free for active Nuvola Pool SMEs",
+    "currency": "USD",
+    "monthly_usd": 19,
+    "waiver_policy": "Free for active Nuvola Instructor Revenue Pool SMEs with >= 1 published or queued course",
+    "billing_rail": "Nuvola Academy /addons Stripe Checkout with 80/20 payout ledger",
+    "instructor_pool_revshare_pct": 15
+  },
+  "capabilities": [
+    "Live TCOLE/POST catalog demand radar ranked by officer & agency requests and estimated monthly pool earnings",
+    "TCOLE-structured syllabus & timed module scaffolding enforcing 50+ instructional minutes per CE credit hour",
+    "Automated 10-question multiple-choice exam bank generation with Texas/federal statutory rationales",
+    "Real-time 4-gate TCOLE compliance readiness evaluation (learning objectives, hour math, quiz coverage, statutory citations)",
+    "Human-in-the-loop Instructor Approval Queue with cryptographic SHA-256 submission receipts and Markdown/JSON package export",
+    "Signed HS256 Nuvola SSO launch flow and scoped JSON-RPC 2.0 MCP server"
+  ],
+  "mcp_endpoint": "/api/nuvola/mcp",
+  "mcp_protocol_version": "2024-11-05",
+  "mcp_tools": [
+    {
+      "name": "get_course_demand_radar",
+      "description": "List high-demand TCOLE/POST courses learners and agencies are requesting that are not yet in the Nuvola catalog, with demand score, target CE hours, and estimated monthly pool revenue share.",
+      "required_scopes": ["courses.read"],
+      "mutates_state": false
+    },
+    {
+      "name": "scaffold_tcole_syllabus",
+      "description": "Turn a topic outline (or demandId) and target CE hours into a TCOLE-structured lesson plan with measurable learning objectives, timed modules, statutory references, 10-question exam bank, and compliance readiness score.",
+      "required_scopes": ["courses.read", "member_data.write"],
+      "mutates_state": true
+    },
+    {
+      "name": "queue_course_submission",
+      "description": "Validate a drafted course against the TCOLE checklist and park it in the Instructor Review Approval Queue for explicit instructor/admin sign-off before submitting to Nuvola's review queue (never auto-publishes).",
+      "required_scopes": ["courses.read", "member_data.write"],
+      "mutates_state": true,
+      "human_approval_required_for_publish": true
+    }
+  ],
+  "auth_contract": {
+    "algorithm": "HS256",
+    "secret_env": "NUVOLA_PLUGIN_SIGNING_SECRET",
+    "launch_purpose": "nuvola:plugin:launch",
+    "call_purpose": "nuvola:plugin:call",
+    "session_purpose": "nuvola:addon:session",
+    "session_cookie": "nuvola_addon_session",
+    "session_cookie_flags": ["HttpOnly", "SameSite=Lax", "Secure (production)"],
+    "scopes": ["courses.read", "member_data.write"]
+  },
+  "governance_rails": {
+    "auto_publish_prohibited": true,
+    "human_approval_required_for": [
+      "Approving a TCOLE course package for Nuvola Academy curriculum review (PATCH /api/drafts action='approve_and_queue')",
+      "Submitting any course into the live Nuvola catalog or Instructor Revenue Pool"
+    ],
+    "immutable_receipt_log": true,
+    "minimum_tcole_compliance_score": 85
+  },
+  "entrypoints": {
+    "web_ui": "/",
+    "nuvola_sso_launch_page": "/nuvola/launch",
+    "nuvola_sso_launch_api": "/api/nuvola/launch",
+    "session_api": "/api/nuvola/session",
+    "demand_radar_api": "/api/demand",
+    "drafts_and_approvals_api": "/api/drafts",
+    "mcp_jsonrpc": "/api/nuvola/mcp",
+    "health": "/api/health",
+    "llms_txt": "/llms.txt",
+    "agent_context": "/agent-context.md"
+  },
+  "ecosystem_links": {
+    "amos_labs": "https://amoslabs.com",
+    "amos_marketplace": "https://marketplace.amoslabs.com",
+    "amos_whitepaper": "https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md",
+    "nuvola_addons": "https://classen.nuvolaacademy.com/addons"
+  }
+}

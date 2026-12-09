@@ -1,0 +1,34 @@
+# Chief & Training Coordinator Audit Pack (`nuvola-audit-pack`)
+
+> In-platform Nuvola Academy Add-on ($49/mo per agency) for Police Chiefs, Sheriffs, and Training Coordinators who need 1-click TCOLE / State POST inspection readiness binders, sworn officer compliance tracking, and human-approved officer reminder workflows.
+
+## Quick Facts
+- **Slug:** `nuvola-audit-pack`
+- **Product Shape:** `nuvola-addon` (HS256 SSO Launch + Scoped Read/Draft MCP Server)
+- **Ecosystem:** `nuvola` (hosted on AMOS ECS, sold through Nuvola Academy `/addons` with 80/20 payout ledger)
+- **Pricing:** `$49/mo per agency`
+- **Install / Subscribe:** https://classen.nuvolaacademy.com/addons
+
+## Core Endpoints
+- `GET /` — Interactive Audit Pack Dashboard (verified Nuvola SSO mode or Preview / Demo Agency Mode)
+- `GET /nuvola/launch?token=<jwt>` — Nuvola Academy SSO Launch UI handoff
+- `GET|POST /api/nuvola/launch` — Exchanges signed HS256 `nuvola:plugin:launch` JWT for `httpOnly` `nuvola_addon_session` cookie
+- `POST /api/nuvola/mcp` — JSON-RPC 2.0 MCP endpoint secured by `Authorization: Bearer <HS256 nuvola:plugin:call JWT>`
+- `GET /api/health` — Service health probe (`{ ok: true, service: "nuvola-audit-pack" }`)
+
+## MCP Tools (`/api/nuvola/mcp`)
+1. `get_agency_compliance_summary` — Scopes: `members.read`, `compliance.read`
+2. `generate_inspection_binder` — Scopes: `members.read`, `compliance.read`, `courses.read`
+3. `draft_officer_nudge` — Scopes: `members.read`, `compliance.read` (parks draft in `pending_approval`; NEVER auto-sends)
+
+## Governance & Safety
+- **Zero Auto-Send:** Neither the UI nor any MCP agent can automatically email a peace officer. Every drafted nudge waits in the Training Coordinator Approval Queue until a human clicks **Approve & Send**.
+- **Immutable Audit Receipts:** Every binder compilation, course verification, and nudge decision is sealed with a SHA-256 digest in the Receipt Log.
+
+## Discovery & Ecosystem Links
+- Machine-readable Agent Card: `/.well-known/agent.json`
+- Full Agent Operational Runbook: `/agent-context.md`
+- Nuvola Academy Add-ons: https://classen.nuvolaacademy.com/addons
+- AMOS Labs: https://amoslabs.com
+- AMOS Marketplace: https://marketplace.amoslabs.com
+- AMOS Whitepaper: https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md

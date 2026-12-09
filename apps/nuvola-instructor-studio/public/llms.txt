@@ -1,0 +1,31 @@
+# Instructor Course Studio & Demand Radar (`nuvola-instructor-studio`)
+
+> Nuvola Academy Add-on (Hybrid standalone authoring workspace + signed HS256 SSO + scoped MCP JSON-RPC 2.0 server) built for law enforcement SMEs and TCOLE/POST instructors in the Nuvola Instructor Revenue Pool.
+
+## What This App Does
+1. **Live TCOLE/POST Course Demand Radar (`/api/demand`)**: Ranks unfulfilled continuing-education topics requested by Texas law enforcement agencies and patrol learners, complete with demand scores, target CE hours, statutory hooks, and estimated monthly earnings from Nuvola's 15% Instructor Revenue Pool + review bounties.
+2. **TCOLE Course & Exam Bank Studio (`/api/drafts`)**: Scaffolds and edits TCOLE-compliant lesson plans with measurable Bloom's learning objectives, timed modules (enforcing >=50 instructional minutes per CE hour), Texas/federal statutory citations, a 10-question multiple-choice exam bank with rationales, and a real-time 4-gate compliance readiness meter.
+3. **Human-Gated Submission Approval Queue & Receipt Log (`PATCH /api/drafts`)**: MCP agents and instructors can park validated courses in `pending_approval`, but **zero courses ever auto-publish**. Explicit instructor SME sign-off emits an immutable SHA-256 receipt (`NUV-REV-...`) and exportable Markdown/JSON course package.
+
+## Pricing & Billing
+- **$19/mo instructor** via Nuvola Academy `/addons` Stripe Checkout (80/20 payout ledger)
+- **Free for active Nuvola Instructor Pool SMEs**
+
+## Key Endpoints
+- Web Studio: `/`
+- Nuvola SSO Launch: `/nuvola/launch?token=<HS256_JWT>` -> `/api/nuvola/launch`
+- Health Check: `GET /api/health`
+- MCP JSON-RPC 2.0: `POST /api/nuvola/mcp` (requires `Authorization: Bearer <nuvola:plugin:call HS256 JWT>`)
+- Machine-readable Agent Card: `/.well-known/agent.json`
+- Full Agent Operational Runbook: `/agent-context.md`
+
+## MCP Tools (`/api/nuvola/mcp`)
+- `get_course_demand_radar` — scopes: `["courses.read"]`
+- `scaffold_tcole_syllabus` — scopes: `["courses.read", "member_data.write"]`
+- `queue_course_submission` — scopes: `["courses.read", "member_data.write"]` (parks in `pending_approval`; never auto-publishes)
+
+## Ecosystem Links
+- Nuvola Academy Add-ons: https://classen.nuvolaacademy.com/addons
+- AMOS Labs: https://amoslabs.com
+- AMOS Marketplace: https://marketplace.amoslabs.com
+- AMOS Whitepaper: https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md

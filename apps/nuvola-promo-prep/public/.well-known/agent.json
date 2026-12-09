@@ -1,0 +1,111 @@
+{
+  "name": "Promotional Exam & Sergeant/Detective Prep Coach",
+  "slug": "nuvola-promo-prep",
+  "description": "AI-operated Texas law enforcement promotional exam & oral-board prep coach for Sergeant, Lieutenant, Detective, and TCOLE Proficiency tracks — plugged directly into Nuvola Academy via signed HS256 SSO and scoped JSON-RPC 2.0 MCP tools.",
+  "version": "1.0.0",
+  "product_shape": "hybrid",
+  "ecosystem": "nuvola",
+  "pricing": {
+    "summary": "$19/mo member · $79/mo agency",
+    "currency": "USD",
+    "billing_channel": "Nuvola Academy /addons Stripe Checkout (80/20 payout ledger)",
+    "tiers": [
+      {
+        "id": "member_monthly",
+        "label": "Individual Peace Officer",
+        "price_monthly_usd": 19,
+        "includes": [
+          "All 4 promotional tracks (Sergeant, Lieutenant, Detective, TCOLE Proficiency)",
+          "5-domain readiness radar & weak-statute tracking",
+          "Unlimited timed statutory drills with Texas Penal Code/CCP rationales",
+          "Oral-board scenario simulator with 5-dimension rubric"
+        ]
+      },
+      {
+        "id": "agency_monthly",
+        "label": "Agency Training Cohort",
+        "price_monthly_usd": 79,
+        "includes": [
+          "Agency-wide officer readiness digest via AMOS Human Approval Queue",
+          "Nuvola Academy SSO + scoped MCP agent integration",
+          "Remediation drill assignment workflow & immutable audit receipts",
+          "80/20 Nuvola Marketplace payout accounting"
+        ]
+      }
+    ]
+  },
+  "target_buyers": [
+    "Classen-Buck Regional Training Academy (2,569 officers)",
+    "CLEAT member agencies",
+    "AACOG Law Enforcement Academy",
+    "Lubbock Police Department & Texas municipal/county agencies"
+  ],
+  "capabilities": [
+    "signed_nuvola_hs256_sso_launch",
+    "scoped_json_rpc_2_mcp_server",
+    "texas_statute_promotional_exam_simulation",
+    "five_domain_readiness_radar_analytics",
+    "oral_board_rubric_coaching",
+    "amos_human_approval_queue_and_sha256_receipts"
+  ],
+  "mcp_endpoint": "/api/nuvola/mcp",
+  "mcp_tools": [
+    {
+      "name": "get_promo_readiness",
+      "required_scopes": ["members.read", "courses.read"],
+      "description": "Returns officer promotional exam readiness across 5 Texas law enforcement domains (Texas Penal Code, CCP, Constitutional Law, Supervision & Leadership, Use of Force) plus weakest statute callout."
+    },
+    {
+      "name": "generate_mock_quiz",
+      "required_scopes": ["courses.read"],
+      "description": "Generates timed scenario & Texas statutory multiple-choice drill questions for sergeant, lieutenant, detective, or tcole_proficiency tracks."
+    },
+    {
+      "name": "record_exam_attempt",
+      "required_scopes": ["courses.read", "member_data.write"],
+      "description": "Records a promotional exam attempt, updates weak-topic domain mastery, appends a SHA-256 audit receipt, and returns the next study focus."
+    }
+  ],
+  "auth_contract": {
+    "algorithm": "HS256",
+    "secret_env": "NUVOLA_PLUGIN_SIGNING_SECRET",
+    "launch_purpose": "nuvola:plugin:launch",
+    "call_purpose": "nuvola:plugin:call",
+    "session_purpose": "nuvola:addon:session",
+    "session_cookie": "nuvola_addon_session",
+    "launch_handoff_url": "/nuvola/launch?nuvola_token=<jwt>",
+    "launch_exchange_api": "POST /api/nuvola/launch",
+    "mcp_auth_header": "Authorization: Bearer <nuvola_call_jwt>",
+    "preview_demo_mode": true
+  },
+  "governance_rails": {
+    "human_approval_required_for": [
+      "agency_readiness_digest",
+      "remediation_assignment",
+      "oral_board_review_request",
+      "roster_export"
+    ],
+    "immutable_receipt_log": true,
+    "receipt_hash_algorithm": "sha256",
+    "fail_closed_mcp_auth": true
+  },
+  "entrypoints": {
+    "web_ui": "/",
+    "nuvola_launch": "/nuvola/launch",
+    "health": "/api/health",
+    "mcp": "/api/nuvola/mcp",
+    "readiness_api": "/api/readiness",
+    "quiz_generate_api": "/api/quizzes/generate",
+    "quiz_grade_api": "/api/quizzes/grade",
+    "oral_board_api": "/api/oral-board",
+    "governance_api": "/api/governance",
+    "llms_txt": "/llms.txt",
+    "agent_context": "/agent-context.md"
+  },
+  "ecosystem_links": {
+    "nuvola_addons_portal": "https://classen.nuvolaacademy.com/addons",
+    "amos_labs": "https://amoslabs.com",
+    "amos_marketplace": "https://marketplace.amoslabs.com",
+    "amos_whitepaper": "https://github.com/amos-labs/.github/blob/main/WHITEPAPER.md"
+  }
+}
