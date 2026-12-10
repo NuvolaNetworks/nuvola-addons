@@ -1,6 +1,11 @@
 import { cookies } from "next/headers";
 import PassportWorkspace from "../components/PassportWorkspace.tsx";
 import {
+  NUVOLA_SANDBOX_COOKIE,
+  extractCanonicalTenantKey,
+  sanitizeSandboxSid,
+} from "../lib/nuvola/runtime.ts";
+import {
   NUVOLA_SESSION_COOKIE,
   verifyNuvolaSessionToken,
 } from "../lib/nuvola/token.ts";
@@ -11,6 +16,7 @@ import {
   SUPPORTED_STATE_CODES,
 } from "../lib/reciprocity/states.ts";
 import {
+  createReadOnlySandboxPreview,
   DEMO_OFFICER_PROFILE,
   listApprovals,
   listCertificates,
@@ -24,8 +30,8 @@ export default async function HomePage() {
   const cookieStore = await cookies();
   const rawSession = cookieStore.get(NUVOLA_SESSION_COOKIE)?.value;
 
-  let sessionMode: "verified_nuvola_sso" | "demo_officer_preview" =
-    "demo_officer_preview";
+  let sessionMode: "authenticated" | "sandbox" = "sandbox";
+  let partitionKey: string | null = null;
   let session = {
     memberId: DEMO_OFFICER_PROFILE.memberId,
     officerName: DEMO_OFFICER_PROFILE.officerName,
@@ -43,7 +49,10 @@ export default async function HomePage() {
   if (rawSession) {
     try {
       const verified = verifyNuvolaSessionToken(rawSession);
-      sessionMode = "verified_nuvola_sso";
+      const tenantKey =
+        extractCanonicalTenantKey(verified.raw as Record<string, unknown>) || verified.tenantKey;
+      sessionMode = "authenticated";
+      partitionKey = `tenant:${tenantKey}`;
       session = {
         memberId: verified.memberId,
         officerName: verified.memberName,
@@ -58,15 +67,25 @@ export default async function HomePage() {
         returnUrl: verified.returnUrl,
       };
     } catch {
-      // Fall back cleanly to demo preview mode if cookie expired or secret rotated
+      // Fall back cleanly to isolated sandbox mode if cookie expired or secret rotated
     }
   }
 
-  const certificates = listCertificates();
+  const sandboxSid = sanitizeSandboxSid(cookieStore.get(NUVOLA_SANDBOX_COOKIE)?.value);
+  const preview =
+    sessionMode === "authenticated" && partitionKey
+      ? {
+          certificates: listCertificates(partitionKey),
+          packets: listPackets(partitionKey),
+          approvals: listApprovals(partitionKey),
+          receipts: listReceipts(partitionKey),
+        }
+      : createReadOnlySandboxPreview(sandboxSid);
+
   const initialState = "MO" as const;
-  const initialAnalysis = evaluateReciprocity(certificates, initialState);
+  const initialAnalysis = evaluateReciprocity(preview.certificates, initialState);
   const statesOverview = SUPPORTED_STATE_CODES.map((code) => {
-    const evaluated = evaluateReciprocity(certificates, code);
+    const evaluated = evaluateReciprocity(preview.certificates, code);
     const rule = STATE_POST_RULES[code];
     return {
       code,
@@ -92,9 +111,9 @@ export default async function HomePage() {
       initialAnalysis={initialAnalysis}
       initialStatesOverview={statesOverview}
       initialRouteLabels={APPROVAL_ROUTE_LABELS}
-      initialPackets={listPackets()}
-      initialApprovals={listApprovals()}
-      initialReceipts={listReceipts()}
+      initialPackets={preview.packets}
+      initialApprovals={preview.approvals}
+      initialReceipts={preview.receipts}
     />
   );
 }

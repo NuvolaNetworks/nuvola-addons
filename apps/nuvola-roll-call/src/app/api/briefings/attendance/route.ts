@@ -1,4 +1,9 @@
-import { readSessionFromRequest } from "../../../../lib/nuvola/token.ts";
+import {
+  authErrorResponse,
+  jsonWithRuntime,
+  resolveRequestRuntime,
+  withRuntimeHeaders,
+} from "../../../../lib/nuvola/runtime.ts";
 import {
   exportRosterCsv,
   exportRosterMarkdown,
@@ -8,51 +13,60 @@ import {
 } from "../../../../lib/briefings/store.ts";
 
 export async function GET(request: Request) {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return authErrorResponse(err);
+  }
+
   const url = new URL(request.url);
   const briefingId = url.searchParams.get("briefingId");
   const format = url.searchParams.get("format");
 
   if (format === "csv") {
-    const csv = exportRosterCsv(briefingId);
+    const csv = exportRosterCsv(ctx.partitionKey, briefingId);
     const filename = briefingId ? `roll-call-roster-${briefingId}.csv` : "roll-call-roster-all.csv";
     return new Response(csv, {
       status: 200,
-      headers: {
+      headers: withRuntimeHeaders(ctx, {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="${filename}"`,
-        "Cache-Control": "no-store",
-      },
+      }),
     });
   }
 
   if (format === "markdown" || format === "md") {
-    const md = exportRosterMarkdown(briefingId);
+    const md = exportRosterMarkdown(ctx.partitionKey, briefingId);
     const filename = briefingId ? `roll-call-roster-${briefingId}.md` : "roll-call-roster-all.md";
     return new Response(md, {
       status: 200,
-      headers: {
+      headers: withRuntimeHeaders(ctx, {
         "Content-Type": "text/markdown; charset=utf-8",
         "Content-Disposition": `attachment; filename="${filename}"`,
-        "Cache-Control": "no-store",
-      },
+      }),
     });
   }
 
-  return Response.json(
-    {
-      attendance: listAttendance(briefingId),
-      stats: getStoreStats(),
-    },
-    { headers: { "Cache-Control": "no-store" } }
-  );
+  return jsonWithRuntime(ctx, {
+    attendance: listAttendance(ctx.partitionKey, briefingId),
+    stats: getStoreStats(ctx.partitionKey),
+  });
 }
 
 export async function POST(request: Request) {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return authErrorResponse(err);
+  }
+
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+    return jsonWithRuntime(ctx, { ok: false, error: "Invalid JSON body" }, 400);
   }
 
   const briefingId =
@@ -82,15 +96,14 @@ export async function POST(request: Request) {
   const squad = typeof body.squad === "string" ? body.squad : undefined;
   const answers = Array.isArray(body.answers) ? body.answers.map((n) => Number(n)) : [];
 
-  const session = readSessionFromRequest(request);
-  const recordedBy =
-    session?.user_name ??
-    (typeof body.recordedBy === "string" && body.recordedBy.trim()
+  const recordedBy = ctx.authenticated
+    ? ctx.userName
+    : typeof body.recordedBy === "string" && body.recordedBy.trim()
       ? body.recordedBy.trim()
-      : "Sgt. Elena Morales (Demo Mode)");
+      : ctx.userName;
 
   try {
-    const result = recordShiftAttendance({
+    const result = recordShiftAttendance(ctx.partitionKey, {
       briefingId,
       badgeNumber,
       officerName,
@@ -98,20 +111,22 @@ export async function POST(request: Request) {
       squad,
       answers,
       recordedBy,
-      agencyId: session ? String(session.corporation_id) : "agency-classen-pd",
+      // NEVER allow body to override authenticated corporation_id
+      agencyId: ctx.authenticated ? ctx.tenantKey : ctx.partitionKey,
     });
 
-    return Response.json(
+    return jsonWithRuntime(
+      ctx,
       {
         ok: true,
         ...result,
-        stats: getStoreStats(),
+        stats: getStoreStats(ctx.partitionKey),
       },
-      { status: 201 }
+      201
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to record shift attendance";
     const status = message.includes("not found") ? 404 : 400;
-    return Response.json({ ok: false, error: message }, { status });
+    return jsonWithRuntime(ctx, { ok: false, error: message }, status);
   }
 }

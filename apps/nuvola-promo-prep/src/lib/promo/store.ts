@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   ORAL_BOARD_SCENARIOS,
   PROMO_DOMAINS,
@@ -13,6 +13,11 @@ import type {
   PromoQuestion,
   RankTrack,
 } from "./catalog.ts";
+import {
+  PartitionedAddonStore,
+  resolvePreferencePair,
+  sha256Canonical,
+} from "../nuvola/runtime.ts";
 
 export interface DomainReadiness {
   domain: PromoDomain;
@@ -47,7 +52,23 @@ export interface OralBoardDrillRecord {
   scorePercent: number;
   checkedRubricIds: string[];
   selfNotes: string;
+  coachingFeedback?: string;
+  coachingSource?: "amos_qwen4" | "deterministic_fallback";
   createdAt: string;
+}
+
+export interface ApprovalDraftPayload {
+  actionType:
+    | "agency_readiness_digest"
+    | "remediation_assignment"
+    | "oral_board_review_request"
+    | "roster_export";
+  title: string;
+  summary: string;
+  targetAgency: string;
+  riskLevel: "medium" | "high";
+  explanation?: string;
+  [key: string]: unknown;
 }
 
 export interface ApprovalQueueItem {
@@ -59,11 +80,20 @@ export interface ApprovalQueueItem {
     | "roster_export";
   title: string;
   summary: string;
+  explanation?: string;
   requestedBy: string;
   targetAgency: string;
   riskLevel: "medium" | "high";
   status: "pending" | "approved" | "rejected";
   createdAt: string;
+  initialDraft: ApprovalDraftPayload;
+  initialDraftDigest: string;
+  finalApproved?: ApprovalDraftPayload;
+  finalOutput?: ApprovalDraftPayload;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
+  citedProcedures: string[];
+  rationale?: string;
   resolvedAt?: string;
   resolvedBy?: string;
   receiptHash?: string;
@@ -78,6 +108,7 @@ export interface AuditReceipt {
   hash: string;
   timestamp: string;
   details: string;
+  wasEdited?: boolean;
 }
 
 export interface OfficerProfile {
@@ -86,7 +117,10 @@ export interface OfficerProfile {
   badgeNumber: string;
   academyName: string;
   defaultTrack: RankTrack;
-  domainScores: Record<PromoDomain, { score: number; attempts: number; delta: number; weakestCitation: string }>;
+  domainScores: Record<
+    PromoDomain,
+    { score: number; attempts: number; delta: number; weakestCitation: string }
+  >;
   recentAttempts: ExamAttemptRecord[];
   oralBoardDrills: OralBoardDrillRecord[];
   streakDays: number;
@@ -102,7 +136,10 @@ export interface PromoReadinessReport {
   overallReadiness: number;
   cutScore: number;
   competitiveScore: number;
-  readinessBand: "Competitive (Top Quartile)" | "Passing — Push for Cut-Score Buffer" | "Remediation Focus Needed";
+  readinessBand:
+    | "Competitive (Top Quartile)"
+    | "Passing — Push for Cut-Score Buffer"
+    | "Remediation Focus Needed";
   streakDays: number;
   totalAttempts: number;
   domains: DomainReadiness[];
@@ -167,6 +204,8 @@ export interface QuizGradeResult {
   results: GradedQuestionResult[];
   updatedReadiness: PromoReadinessReport;
   nextStudyFocus: string;
+  coachingFeedback?: string;
+  coachingSource?: "amos_qwen4" | "deterministic_fallback";
 }
 
 export const DEMO_OFFICER_KEY = "demo-officer";
@@ -179,21 +218,84 @@ const DOMAIN_WEAKEST_DEFAULT: Record<PromoDomain, string> = {
   use_of_force: "Texas PC § 9.51(c) & CCP Art. 2.1387 Duty to Intervene",
 };
 
-interface PromoStoreState {
+export interface PromoStoreState {
   profiles: Map<string, OfficerProfile>;
   approvals: ApprovalQueueItem[];
   receipts: AuditReceipt[];
-}
-
-function sha256Short(input: string): string {
-  return createHash("sha256").update(input).digest("hex").slice(0, 16);
 }
 
 function clampScore(val: number): number {
   return Math.max(20, Math.min(100, Math.round(val)));
 }
 
-function createInitialStoreState(): PromoStoreState {
+function makeSeededApproval(params: {
+  id: string;
+  actionType: ApprovalQueueItem["actionType"];
+  title: string;
+  summary: string;
+  requestedBy: string;
+  targetAgency: string;
+  riskLevel: "medium" | "high";
+  status: "pending" | "approved" | "rejected";
+  createdAt: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+}): ApprovalQueueItem {
+  const initialDraft: ApprovalDraftPayload = {
+    actionType: params.actionType,
+    title: params.title,
+    summary: params.summary,
+    targetAgency: params.targetAgency,
+    riskLevel: params.riskLevel,
+  };
+  const initialDraftDigest = sha256Canonical(initialDraft);
+  const receiptHash =
+    params.status !== "pending" && params.resolvedAt
+      ? sha256Canonical({
+          app_slug: "nuvola-promo-prep",
+          approval_id: params.id,
+          decision: params.status,
+          resolved_at: params.resolvedAt,
+          initial_draft_digest: initialDraftDigest,
+        })
+      : undefined;
+
+  return {
+    id: params.id,
+    actionType: params.actionType,
+    title: params.title,
+    summary: params.summary,
+    requestedBy: params.requestedBy,
+    targetAgency: params.targetAgency,
+    riskLevel: params.riskLevel,
+    status: params.status,
+    createdAt: params.createdAt,
+    initialDraft: structuredClone(initialDraft),
+    initialDraftDigest,
+    ...(params.status !== "pending"
+      ? {
+          finalApproved: structuredClone(initialDraft),
+          finalOutput: structuredClone(initialDraft),
+          finalOutputDigest: initialDraftDigest,
+          wasEdited: false,
+        }
+      : {}),
+    citedProcedures: [],
+    resolvedAt: params.resolvedAt,
+    resolvedBy: params.resolvedBy,
+    receiptHash,
+  };
+}
+
+function createInitialStoreState(partitionKey: string): PromoStoreState {
+  if (partitionKey.startsWith("tenant:")) {
+    return {
+      profiles: new Map<string, OfficerProfile>(),
+      approvals: [],
+      receipts: [],
+    };
+  }
+
   const profiles = new Map<string, OfficerProfile>();
 
   const demoProfile: OfficerProfile = {
@@ -281,7 +383,8 @@ function createInitialStoreState(): PromoStoreState {
         rankTrack: "sergeant",
         scorePercent: 80,
         checkedRubricIds: ["ob-sgt-02-cmd", "ob-sgt-02-saf", "ob-sgt-02-deesc", "ob-sgt-02-doc"],
-        selfNotes: "Remember to explicitly cite TX Gov't Code Ch. 614 and Fourth Amendment cell-phone seizure limits.",
+        selfNotes:
+          "Remember to explicitly cite TX Gov't Code Ch. 614 and Fourth Amendment cell-phone seizure limits.",
         createdAt: "2026-12-07T21:10:00Z",
       },
     ],
@@ -289,8 +392,23 @@ function createInitialStoreState(): PromoStoreState {
 
   profiles.set(DEMO_OFFICER_KEY, demoProfile);
 
+  const apr100 = makeSeededApproval({
+    id: "apr-100",
+    actionType: "roster_export",
+    title: "Export TCOLE Proficiency Study Completion Ledger",
+    summary:
+      "Generated signed 80/20 Nuvola add-on participation summary for AACOG quarterly training audit.",
+    requestedBy: "AMOS Promo Coach Agent",
+    targetAgency: "AACOG Law Enforcement Academy",
+    riskLevel: "medium",
+    status: "approved",
+    createdAt: "2026-12-08T11:00:00Z",
+    resolvedAt: "2026-12-08T11:18:00Z",
+    resolvedBy: "Sgt. R. Delgado (Training Admin)",
+  });
+
   const approvals: ApprovalQueueItem[] = [
-    {
+    makeSeededApproval({
       id: "apr-101",
       actionType: "agency_readiness_digest",
       title: "Publish Weekly Sergeant Cohort Readiness Digest",
@@ -301,8 +419,8 @@ function createInitialStoreState(): PromoStoreState {
       riskLevel: "medium",
       status: "pending",
       createdAt: "2026-12-09T14:20:00Z",
-    },
-    {
+    }),
+    makeSeededApproval({
       id: "apr-102",
       actionType: "remediation_assignment",
       title: "Assign CCP Art. 18.01 Evidentiary Warrant Remediation Pack",
@@ -313,22 +431,8 @@ function createInitialStoreState(): PromoStoreState {
       riskLevel: "high",
       status: "pending",
       createdAt: "2026-12-09T16:05:00Z",
-    },
-    {
-      id: "apr-100",
-      actionType: "roster_export",
-      title: "Export TCOLE Proficiency Study Completion Ledger",
-      summary:
-        "Generated signed 80/20 Nuvola add-on participation summary for AACOG quarterly training audit.",
-      requestedBy: "AMOS Promo Coach Agent",
-      targetAgency: "AACOG Law Enforcement Academy",
-      riskLevel: "medium",
-      status: "approved",
-      createdAt: "2026-12-08T11:00:00Z",
-      resolvedAt: "2026-12-08T11:18:00Z",
-      resolvedBy: "Sgt. R. Delgado (Training Admin)",
-      receiptHash: sha256Short("apr-100:approved:2026-12-08T11:18:00Z"),
-    },
+    }),
+    apr100,
   ];
 
   const receipts: AuditReceipt[] = [
@@ -338,9 +442,11 @@ function createInitialStoreState(): PromoStoreState {
       actor: "Sgt. R. Delgado (Training Admin)",
       target: "AACOG Law Enforcement Academy",
       outcome: "approved",
-      hash: sha256Short("apr-100:approved:2026-12-08T11:18:00Z"),
+      hash: apr100.receiptHash!,
       timestamp: "2026-12-08T11:18:00Z",
-      details: "Approved quarterly TCOLE promotional study completion export with Nuvola 80/20 payout verification.",
+      details:
+        "Approved quarterly TCOLE promotional study completion export with Nuvola 80/20 payout verification.",
+      wasEdited: false,
     },
     {
       id: "rcpt-9002",
@@ -348,9 +454,14 @@ function createInitialStoreState(): PromoStoreState {
       actor: "Ofc. Marcus Vance (#4418)",
       target: "Sergeant Track — Timed Statutory Drill",
       outcome: "recorded",
-      hash: sha256Short("att-seed-01:80:2026-12-08T15:40:00Z"),
+      hash: sha256Canonical({
+        attempt_id: "att-seed-01",
+        score: 80,
+        timestamp: "2026-12-08T15:40:00Z",
+      }),
       timestamp: "2026-12-08T15:40:00Z",
-      details: "Scored 80% (4/5). Weakest domain flagged: Code of Criminal Procedure (CCP Art. 14.03 / 18.01).",
+      details:
+        "Scored 80% (4/5). Weakest domain flagged: Code of Criminal Procedure (CCP Art. 14.03 / 18.01).",
     },
   ];
 
@@ -358,21 +469,31 @@ function createInitialStoreState(): PromoStoreState {
 }
 
 const globalForPromo = globalThis as typeof globalThis & {
-  __NUVOLA_PROMO_STORE__?: PromoStoreState;
+  __NUVOLA_PROMO_PARTITIONED_STORE__?: PartitionedAddonStore<PromoStoreState>;
 };
 
-function getStore(): PromoStoreState {
-  if (!globalForPromo.__NUVOLA_PROMO_STORE__) {
-    globalForPromo.__NUVOLA_PROMO_STORE__ = createInitialStoreState();
+export function getPromoPartitionStore(): PartitionedAddonStore<PromoStoreState> {
+  if (!globalForPromo.__NUVOLA_PROMO_PARTITIONED_STORE__) {
+    globalForPromo.__NUVOLA_PROMO_PARTITIONED_STORE__ =
+      new PartitionedAddonStore<PromoStoreState>(createInitialStoreState);
   }
-  return globalForPromo.__NUVOLA_PROMO_STORE__;
+  return globalForPromo.__NUVOLA_PROMO_PARTITIONED_STORE__;
+}
+
+export function resetPromoStore(): void {
+  getPromoPartitionStore().reset();
+}
+
+function getPartitionState(partitionKey: string, nowMs?: number): PromoStoreState {
+  return getPromoPartitionStore().get(partitionKey, nowMs);
 }
 
 export function ensureOfficerProfile(
+  partitionKey: string,
   officerKey: string,
   meta?: { officerName?: string; academyName?: string; badgeNumber?: string }
 ): OfficerProfile {
-  const store = getStore();
+  const store = getPartitionState(partitionKey);
   const existing = store.profiles.get(officerKey);
   if (existing) {
     if (meta?.officerName) existing.officerName = meta.officerName;
@@ -428,12 +549,15 @@ export function ensureOfficerProfile(
 }
 
 export function getOfficerReadiness(
+  partitionKey: string,
   officerKey = DEMO_OFFICER_KEY,
   rankTrackInput?: string,
   meta?: { officerName?: string; academyName?: string }
 ): PromoReadinessReport {
-  const profile = ensureOfficerProfile(officerKey, meta);
-  const rankTrack: RankTrack = isValidRankTrack(rankTrackInput) ? rankTrackInput : profile.defaultTrack;
+  const profile = ensureOfficerProfile(partitionKey, officerKey, meta);
+  const rankTrack: RankTrack = isValidRankTrack(rankTrackInput)
+    ? rankTrackInput
+    : profile.defaultTrack;
   const trackMeta = getRankTrackMeta(rankTrack);
 
   const domains: DomainReadiness[] = PROMO_DOMAINS.map((metaItem) => {
@@ -497,14 +621,19 @@ export function getOfficerReadiness(
 }
 
 export function generateMockQuiz(options: {
+  partitionKey: string;
   rankTrack?: string;
   domain?: string;
   count?: number;
   officerKey?: string;
 }): GeneratedMockQuiz {
-  const rankTrack: RankTrack = isValidRankTrack(options.rankTrack) ? options.rankTrack : "sergeant";
+  const rankTrack: RankTrack = isValidRankTrack(options.rankTrack)
+    ? options.rankTrack
+    : "sergeant";
   const domainFilter: PromoDomain | "all" =
-    options.domain && options.domain !== "all" && isValidPromoDomain(options.domain) ? options.domain : "all";
+    options.domain && options.domain !== "all" && isValidPromoDomain(options.domain)
+      ? options.domain
+      : "all";
   const requestedCount = Math.max(1, Math.min(10, Number(options.count) || 5));
 
   const trackQuestions = PROMO_QUESTIONS.filter((q) => q.rankTrack === rankTrack);
@@ -516,13 +645,11 @@ export function generateMockQuiz(options: {
     const crossTrackDomain = otherQuestions.filter((q) => q.domain === domainFilter);
     pool = [...exact, ...crossTrackDomain];
   } else {
-    // Prioritize track-matched questions first, then supplement with cross-track statutory items if requestedCount > 5
     pool = [...trackQuestions, ...otherQuestions];
   }
 
-  // If officer has weak domain and no explicit domain filter, bubble weakest domain question to top
   if (options.officerKey && domainFilter === "all") {
-    const readiness = getOfficerReadiness(options.officerKey, rankTrack);
+    const readiness = getOfficerReadiness(options.partitionKey, options.officerKey, rankTrack);
     const weakDomain = readiness.weakestDomain.domain;
     pool.sort((a, b) => {
       const aMatchTrack = a.rankTrack === rankTrack ? 0 : 1;
@@ -564,6 +691,7 @@ export function generateMockQuiz(options: {
 }
 
 export function gradeQuizSubmission(input: {
+  partitionKey: string;
   officerKey?: string;
   officerName?: string;
   academyName?: string;
@@ -572,14 +700,19 @@ export function gradeQuizSubmission(input: {
   elapsedSeconds?: number;
 }): QuizGradeResult {
   const officerKey = input.officerKey || DEMO_OFFICER_KEY;
-  const rankTrack: RankTrack = isValidRankTrack(input.rankTrack) ? input.rankTrack : "sergeant";
+  const rankTrack: RankTrack = isValidRankTrack(input.rankTrack)
+    ? input.rankTrack
+    : "sergeant";
   const elapsedSeconds = Math.max(1, Math.round(Number(input.elapsedSeconds) || 120));
 
   const questionMap = new Map(PROMO_QUESTIONS.map((q) => [q.id, q]));
   const domainLabelMap = new Map(PROMO_DOMAINS.map((d) => [d.id, d.label]));
 
   const results: GradedQuestionResult[] = [];
-  const domainTallies = new Map<PromoDomain, { correct: number; total: number; missedCitations: string[] }>();
+  const domainTallies = new Map<
+    PromoDomain,
+    { correct: number; total: number; missedCitations: string[] }
+  >();
 
   for (const ans of input.answers) {
     const q = questionMap.get(ans.questionId);
@@ -598,7 +731,11 @@ export function gradeQuizSubmission(input: {
       rationale: q.rationale,
     });
 
-    const tally = domainTallies.get(q.domain) ?? { correct: 0, total: 0, missedCitations: [] };
+    const tally = domainTallies.get(q.domain) ?? {
+      correct: 0,
+      total: 0,
+      missedCitations: [],
+    };
     tally.total += 1;
     if (isCorrect) {
       tally.correct += 1;
@@ -632,6 +769,7 @@ export function gradeQuizSubmission(input: {
   }
 
   const { attempt, updatedReadiness } = recordExamAttempt({
+    partitionKey: input.partitionKey,
     officerKey,
     officerName: input.officerName,
     academyName: input.academyName,
@@ -664,6 +802,7 @@ export function gradeQuizSubmission(input: {
 }
 
 export function recordExamAttempt(input: {
+  partitionKey: string;
   officerKey?: string;
   officerName?: string;
   academyName?: string;
@@ -682,13 +821,15 @@ export function recordExamAttempt(input: {
   updatedReadiness: PromoReadinessReport;
   receipt: AuditReceipt;
 } {
-  const store = getStore();
+  const store = getPartitionState(input.partitionKey);
   const officerKey = input.officerKey || DEMO_OFFICER_KEY;
-  const profile = ensureOfficerProfile(officerKey, {
+  const profile = ensureOfficerProfile(input.partitionKey, officerKey, {
     officerName: input.officerName,
     academyName: input.academyName,
   });
-  const rankTrack: RankTrack = isValidRankTrack(input.rankTrack) ? input.rankTrack : profile.defaultTrack;
+  const rankTrack: RankTrack = isValidRankTrack(input.rankTrack)
+    ? input.rankTrack
+    : profile.defaultTrack;
   const scorePercent = clampScore(input.scorePercent);
   const totalCount = Math.max(1, Math.round(Number(input.totalCount) || 5));
   const correctCount =
@@ -697,14 +838,15 @@ export function recordExamAttempt(input: {
       : Math.round((scorePercent / 100) * totalCount);
   const elapsedSeconds = Math.max(1, Math.round(Number(input.elapsedSeconds) || 240));
 
-  const effectiveDomainScores: Partial<Record<PromoDomain, number>> = { ...(input.domainScores ?? {}) };
+  const effectiveDomainScores: Partial<Record<PromoDomain, number>> = {
+    ...(input.domainScores ?? {}),
+  };
   if (input.weakTopicDomain && isValidPromoDomain(input.weakTopicDomain)) {
     if (effectiveDomainScores[input.weakTopicDomain] === undefined) {
       effectiveDomainScores[input.weakTopicDomain] = scorePercent;
     }
   }
 
-  // If no explicit domain breakdown provided, blend attempt score across all 5 domains gently
   const targetDomains: PromoDomain[] =
     Object.keys(effectiveDomainScores).length > 0
       ? (Object.keys(effectiveDomainScores).filter(isValidPromoDomain) as PromoDomain[])
@@ -744,13 +886,23 @@ export function recordExamAttempt(input: {
     profile.recentAttempts = profile.recentAttempts.slice(0, 25);
   }
 
+  const receiptHash = sha256Canonical({
+    app_slug: "nuvola-promo-prep",
+    partition: input.partitionKey,
+    attempt_id: attempt.id,
+    officer_key: officerKey,
+    rank_track: rankTrack,
+    score_percent: scorePercent,
+    timestamp,
+  });
+
   const receipt: AuditReceipt = {
     id: `rcpt-${randomUUID().slice(0, 8)}`,
     action: input.source === "mcp_agent" ? "mcp_record_exam_attempt" : "quiz_attempt_recorded",
     actor: profile.officerName,
     target: `${getRankTrackMeta(rankTrack).shortLabel} Track (${correctCount}/${totalCount})`,
     outcome: input.source === "mcp_agent" ? "mcp_call" : "recorded",
-    hash: sha256Short(`${attempt.id}:${officerKey}:${scorePercent}:${timestamp}`),
+    hash: receiptHash,
     timestamp,
     details: `Recorded ${scorePercent}% promotional exam attempt via ${attempt.source}.`,
   };
@@ -759,7 +911,7 @@ export function recordExamAttempt(input: {
     store.receipts = store.receipts.slice(0, 50);
   }
 
-  const updatedReadiness = getOfficerReadiness(officerKey, rankTrack);
+  const updatedReadiness = getOfficerReadiness(input.partitionKey, officerKey, rankTrack);
   return { attempt, updatedReadiness, receipt };
 }
 
@@ -772,6 +924,7 @@ export function listOralBoardScenarios(rankTrack?: string): OralBoardScenario[] 
 }
 
 export function recordOralBoardDrill(input: {
+  partitionKey: string;
   officerKey?: string;
   officerName?: string;
   academyName?: string;
@@ -779,19 +932,21 @@ export function recordOralBoardDrill(input: {
   checkedRubricIds: string[];
   selfNotes?: string;
   requestSupervisorReview?: boolean;
+  coachingFeedback?: string;
+  coachingSource?: "amos_qwen4" | "deterministic_fallback";
+  citedProcedures?: string[];
 }): {
   drill: OralBoardDrillRecord;
   updatedReadiness: PromoReadinessReport;
   approvalCreated?: ApprovalQueueItem;
 } {
-  const store = getStore();
   const scenario = ORAL_BOARD_SCENARIOS.find((s) => s.id === input.scenarioId);
   if (!scenario) {
     throw new Error(`Unknown oral-board scenario: ${input.scenarioId}`);
   }
 
   const officerKey = input.officerKey || DEMO_OFFICER_KEY;
-  const profile = ensureOfficerProfile(officerKey, {
+  const profile = ensureOfficerProfile(input.partitionKey, officerKey, {
     officerName: input.officerName,
     academyName: input.academyName,
   });
@@ -812,13 +967,15 @@ export function recordOralBoardDrill(input: {
     scorePercent,
     checkedRubricIds: checked,
     selfNotes: (input.selfNotes ?? "").trim().slice(0, 1000),
+    coachingFeedback: input.coachingFeedback,
+    coachingSource: input.coachingSource,
     createdAt: new Date().toISOString(),
   };
 
   profile.oralBoardDrills.unshift(drill);
 
-  // Blend score into use_of_force and supervision_leadership domains
   recordExamAttempt({
+    partitionKey: input.partitionKey,
     officerKey,
     rankTrack: scenario.rankTrack,
     scorePercent,
@@ -835,30 +992,30 @@ export function recordOralBoardDrill(input: {
   let approvalCreated: ApprovalQueueItem | undefined;
   if (input.requestSupervisorReview) {
     approvalCreated = createApprovalRequest({
+      partitionKey: input.partitionKey,
       actionType: "oral_board_review_request",
       title: `Oral Board Coaching Review: ${scenario.title}`,
       summary: `${profile.officerName} completed "${scenario.title}" (${scorePercent}% rubric score) and requested Training Sergeant feedback before publishing to agency coaching log.`,
+      explanation: input.coachingFeedback,
       requestedBy: profile.officerName,
       targetAgency: profile.academyName,
       riskLevel: "medium",
+      citedProcedures: input.citedProcedures,
     });
   }
 
-  // Ensure store is referenced
-  void store;
-
   return {
     drill,
-    updatedReadiness: getOfficerReadiness(officerKey, scenario.rankTrack),
+    updatedReadiness: getOfficerReadiness(input.partitionKey, officerKey, scenario.rankTrack),
     approvalCreated,
   };
 }
 
-export function listGovernanceState(): {
+export function listGovernanceState(partitionKey: string): {
   approvals: ApprovalQueueItem[];
   receipts: AuditReceipt[];
 } {
-  const store = getStore();
+  const store = getPartitionState(partitionKey);
   return {
     approvals: [...store.approvals],
     receipts: [...store.receipts],
@@ -866,42 +1023,105 @@ export function listGovernanceState(): {
 }
 
 export function createApprovalRequest(input: {
+  partitionKey: string;
   actionType: ApprovalQueueItem["actionType"];
   title: string;
   summary: string;
+  explanation?: string;
   requestedBy: string;
   targetAgency: string;
   riskLevel?: "medium" | "high";
+  citedProcedures?: string[];
 }): ApprovalQueueItem {
-  const store = getStore();
+  const store = getPartitionState(input.partitionKey);
+  const riskLevel = input.riskLevel ?? "medium";
+  const initialDraft: ApprovalDraftPayload = {
+    actionType: input.actionType,
+    title: input.title,
+    summary: input.summary,
+    targetAgency: input.targetAgency,
+    riskLevel,
+    ...(input.explanation !== undefined ? { explanation: input.explanation } : {}),
+  };
+  const initialDraftDigest = sha256Canonical(initialDraft);
+
   const item: ApprovalQueueItem = {
     id: `apr-${randomUUID().slice(0, 6)}`,
     actionType: input.actionType,
     title: input.title,
     summary: input.summary,
+    explanation: input.explanation,
     requestedBy: input.requestedBy,
     targetAgency: input.targetAgency,
-    riskLevel: input.riskLevel ?? "medium",
+    riskLevel,
     status: "pending",
     createdAt: new Date().toISOString(),
+    initialDraft: structuredClone(initialDraft),
+    initialDraftDigest,
+    citedProcedures: [...(input.citedProcedures ?? [])],
   };
   store.approvals.unshift(item);
   return item;
 }
 
-export function resolveApprovalRequest(
-  id: string,
-  decision: "approved" | "rejected",
-  reviewer = "Training Coordinator (Human-in-the-Loop)"
-): { approval: ApprovalQueueItem; receipt: AuditReceipt } {
-  const store = getStore();
-  const item = store.approvals.find((a) => a.id === id);
+export function resolveApprovalRequest(params: {
+  partitionKey: string;
+  id: string;
+  decision: "approved" | "rejected";
+  reviewer?: string;
+  rationale?: string;
+  editedPayload?: Record<string, unknown> | null;
+}): { approval: ApprovalQueueItem; receipt: AuditReceipt } {
+  const store = getPartitionState(params.partitionKey);
+  const item = store.approvals.find((a) => a.id === params.id);
   if (!item) {
-    throw new Error(`Approval item not found: ${id}`);
+    throw new Error(`Approval item not found: ${params.id}`);
   }
+  const reviewer = params.reviewer || "Training Coordinator (Human-in-the-Loop)";
   const timestamp = new Date().toISOString();
-  const hash = sha256Short(`${item.id}:${decision}:${reviewer}:${timestamp}`);
-  item.status = decision;
+
+  const pref = resolvePreferencePair({
+    initialDraft: item.initialDraft,
+    initialDraftDigest: item.initialDraftDigest,
+    editedPayload: params.editedPayload,
+  });
+
+  if (pref.wasEdited) {
+    if (typeof pref.finalOutput.title === "string" && pref.finalOutput.title.trim()) {
+      item.title = pref.finalOutput.title.trim();
+    }
+    if (typeof pref.finalOutput.summary === "string" && pref.finalOutput.summary.trim()) {
+      item.summary = pref.finalOutput.summary.trim();
+    }
+    if (typeof pref.finalOutput.targetAgency === "string" && pref.finalOutput.targetAgency.trim()) {
+      item.targetAgency = pref.finalOutput.targetAgency.trim();
+    }
+    if (typeof pref.finalOutput.explanation === "string") {
+      item.explanation = pref.finalOutput.explanation;
+    }
+  }
+
+  const rationale = (params.rationale ?? "").trim();
+  const hash = sha256Canonical({
+    app_slug: "nuvola-promo-prep",
+    partition: params.partitionKey,
+    approval_id: item.id,
+    action_type: item.actionType,
+    decision: params.decision,
+    reviewer,
+    rationale,
+    initial_draft_digest: pref.initialDraftDigest,
+    final_output_digest: pref.finalOutputDigest,
+    was_edited: pref.wasEdited,
+    timestamp,
+  });
+
+  item.status = params.decision;
+  item.finalApproved = pref.finalOutput;
+  item.finalOutput = pref.finalOutput;
+  item.finalOutputDigest = pref.finalOutputDigest;
+  item.wasEdited = pref.wasEdited;
+  item.rationale = rationale || undefined;
   item.resolvedAt = timestamp;
   item.resolvedBy = reviewer;
   item.receiptHash = hash;
@@ -911,10 +1131,13 @@ export function resolveApprovalRequest(
     action: item.actionType,
     actor: reviewer,
     target: item.targetAgency,
-    outcome: decision,
+    outcome: params.decision,
     hash,
     timestamp,
-    details: `${decision === "approved" ? "Approved" : "Rejected"} "${item.title}" — ${item.summary}`,
+    details: `${params.decision === "approved" ? "Approved" : "Rejected"}${
+      pref.wasEdited ? " (edited)" : ""
+    } "${item.title}" — ${item.summary}`,
+    wasEdited: pref.wasEdited,
   };
   store.receipts.unshift(receipt);
   return { approval: item, receipt };

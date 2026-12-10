@@ -12,24 +12,31 @@ export type NuvolaTokenPurpose =
 
 export interface NuvolaTokenClaims {
   purpose: NuvolaTokenPurpose;
-  sub: string;
+  sub?: string;
   iss?: string;
   aud?: string | string[];
   iat?: number;
   exp?: number;
   nbf?: number;
   jti?: string;
+  corporation_id?: string | number;
+  corporation_name?: string;
   academy_id?: string;
   academy_slug?: string;
   academy_name?: string;
+  agency_id?: string;
   member_id?: string;
   member_name?: string;
   member_email?: string;
+  user_id?: string | number;
+  user_name?: string;
+  user_email?: string;
   badge_number?: string;
   agency_name?: string;
   home_state?: string;
   tcole_pid?: string;
   scopes?: string[];
+  granted_scopes?: string[];
   scope?: string;
   return_url?: string;
   [key: string]: unknown;
@@ -38,6 +45,9 @@ export interface NuvolaTokenClaims {
 export interface VerifiedNuvolaContext {
   purpose: NuvolaTokenPurpose;
   sub: string;
+  tenantKey: string;
+  corporationId?: string;
+  agencyId?: string;
   academyId: string;
   academySlug: string;
   academyName: string;
@@ -84,6 +94,12 @@ function base64UrlDecodeToBuffer(input: string): Buffer {
   return Buffer.from(input, "base64url");
 }
 
+export function extractTenantIdClaim(claims: Record<string, unknown>): string {
+  const raw = claims.corporation_id || claims.academy_id || claims.agency_id;
+  if (raw === undefined || raw === null) return "";
+  return String(raw).trim();
+}
+
 export function getSigningSecret(explicitSecret?: string): string {
   const secret = explicitSecret ?? process.env.NUVOLA_PLUGIN_SIGNING_SECRET;
   if (!secret || secret.trim().length === 0) {
@@ -95,9 +111,7 @@ export function getSigningSecret(explicitSecret?: string): string {
   return secret;
 }
 
-export function normalizeScopes(
-  scopes?: string[] | string | null
-): string[] {
+export function normalizeScopes(scopes?: unknown): string[] {
   if (!scopes) return [];
   if (Array.isArray(scopes)) {
     return Array.from(
@@ -146,17 +160,22 @@ export function missingScopes(
 export function signNuvolaToken(
   claims: Partial<NuvolaTokenClaims> & {
     purpose: NuvolaTokenPurpose;
-    sub: string;
+    sub?: string;
   },
   options?: { secret?: string; expiresInSeconds?: number }
 ): string {
   const secret = getSigningSecret(options?.secret);
   const now = Math.floor(Date.now() / 1000);
   const ttl = options?.expiresInSeconds ?? 300;
+  const sub =
+    claims.sub ??
+    (claims.member_id ? String(claims.member_id) : undefined) ??
+    (claims.user_id !== undefined ? String(claims.user_id) : "mem_nuvola");
 
   const header = { alg: "HS256", typ: "JWT" };
   const payload: NuvolaTokenClaims = {
     ...claims,
+    sub,
     iat: claims.iat ?? now,
     exp: claims.exp ?? now + ttl,
     jti: claims.jti ?? randomUUID(),
@@ -231,22 +250,42 @@ export function verifyNuvolaToken(
     );
   }
 
-  const scopes = normalizeScopes(payload.scopes ?? payload.scope);
-  const memberId = String(payload.member_id ?? payload.sub ?? "member_unknown");
+  const scopes = normalizeScopes(payload.scopes ?? payload.granted_scopes ?? payload.scope);
+  const memberId = String(payload.member_id ?? payload.user_id ?? payload.sub ?? "member_unknown");
+  const explicitTenant = extractTenantIdClaim(payload as Record<string, unknown>);
+  const tenantKey = explicitTenant || "acad_classen_buck";
+  const academyId = String(payload.academy_id || explicitTenant || "acad_classen_buck");
 
   return {
     purpose: payload.purpose,
     sub: String(payload.sub ?? memberId),
-    academyId: String(payload.academy_id ?? "acad_classen_buck"),
-    academySlug: String(payload.academy_slug ?? "classen"),
+    tenantKey,
+    corporationId:
+      payload.corporation_id !== undefined && payload.corporation_id !== null
+        ? String(payload.corporation_id).trim()
+        : undefined,
+    agencyId:
+      payload.agency_id !== undefined && payload.agency_id !== null
+        ? String(payload.agency_id).trim()
+        : undefined,
+    academyId,
+    academySlug: String(payload.academy_slug ?? tenantKey),
     academyName: String(
-      payload.academy_name ?? "Classen-Buck Law Enforcement Training"
+      payload.academy_name ??
+        payload.corporation_name ??
+        "Classen-Buck Law Enforcement Training"
     ),
     memberId,
-    memberName: String(payload.member_name ?? "Nuvola Academy Officer"),
-    memberEmail: String(payload.member_email ?? "officer@classen.nuvolaacademy.com"),
+    memberName: String(
+      payload.member_name ?? payload.user_name ?? "Nuvola Academy Officer"
+    ),
+    memberEmail: String(
+      payload.member_email ?? payload.user_email ?? "officer@classen.nuvolaacademy.com"
+    ),
     badgeNumber: String(payload.badge_number ?? "TX-482910"),
-    agencyName: String(payload.agency_name ?? "Municipal Police Department"),
+    agencyName: String(
+      payload.agency_name ?? payload.corporation_name ?? "Municipal Police Department"
+    ),
     homeState: String(payload.home_state ?? "TX"),
     tcolePid: String(payload.tcole_pid ?? "482910"),
     scopes,
@@ -283,6 +322,8 @@ export function signNuvolaSessionToken(
       sub: context.sub,
       iss: "nuvola-ce-passport",
       aud: "nuvola-ce-passport",
+      ...(context.corporationId ? { corporation_id: context.corporationId } : {}),
+      ...(context.agencyId ? { agency_id: context.agencyId } : {}),
       academy_id: context.academyId,
       academy_slug: context.academySlug,
       academy_name: context.academyName,

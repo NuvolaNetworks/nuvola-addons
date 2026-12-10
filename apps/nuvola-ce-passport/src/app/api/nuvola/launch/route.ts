@@ -8,13 +8,16 @@ import {
 
 function extractTokenFromUrl(request: Request): string | null {
   const url = new URL(request.url);
-  return url.searchParams.get("token");
+  return url.searchParams.get("token") || url.searchParams.get("nuvola_token");
 }
 
 function exchangeLaunchToken(token: string) {
   const verified = verifyNuvolaLaunchToken(token);
   const sessionJwt = signNuvolaSessionToken({
     sub: verified.sub,
+    tenantKey: verified.tenantKey,
+    corporationId: verified.corporationId,
+    agencyId: verified.agencyId,
     academyId: verified.academyId,
     academySlug: verified.academySlug,
     academyName: verified.academyName,
@@ -78,8 +81,8 @@ export async function POST(request: Request): Promise<Response> {
   let token = extractTokenFromUrl(request);
   if (!token) {
     try {
-      const body = (await request.json()) as { token?: string };
-      token = body.token ?? null;
+      const body = (await request.json()) as { token?: string; nuvola_token?: string };
+      token = body.token ?? body.nuvola_token ?? null;
     } catch {
       token = null;
     }
@@ -101,9 +104,11 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json(
       {
         ok: true,
+        mode: "authenticated",
         redirectTo: "/",
         session: {
-          mode: "verified_nuvola_sso",
+          mode: "authenticated",
+          tenantKey: verified.tenantKey,
           memberId: verified.memberId,
           officerName: verified.memberName,
           memberEmail: verified.memberEmail,
@@ -141,7 +146,7 @@ export async function POST(request: Request): Promise<Response> {
 
 export async function DELETE(): Promise<Response> {
   return Response.json(
-    { ok: true, mode: "demo" },
+    { ok: true, mode: "sandbox" },
     {
       status: 200,
       headers: {

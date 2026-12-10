@@ -18,17 +18,20 @@ export interface NuvolaBaseClaims {
   nbf?: number;
   purpose: string;
   plugin_slug?: string;
-  academy_id?: string;
+  corporation_id?: string | number;
+  corporation_name?: string;
+  academy_id?: string | number;
   academy_slug?: string;
   academy_name?: string;
-  agency_id?: string;
+  agency_id?: string | number;
   agency_name?: string;
-  user_id?: string;
+  user_id?: string | number;
   user_name?: string;
   user_email?: string;
   role?: string;
   pool_status?: string;
   scopes?: string[];
+  granted_scopes?: string[];
   [key: string]: unknown;
 }
 
@@ -287,13 +290,31 @@ export function verifyHs256Token<T extends NuvolaBaseClaims>(
     };
   }
 
-  const scopes = normalizeScopes(payload.scopes ?? payload.scope);
+  const scopes = normalizeScopes(payload.scopes ?? payload.granted_scopes ?? payload.scope);
   const normalizedClaims = {
     ...payload,
     scopes,
   } as unknown as T;
 
   return { ok: true, claims: normalizedClaims };
+}
+
+function resolveCanonicalAcademyOrCorpId(claims: Record<string, unknown>): string {
+  const candidates = [
+    claims.corporation_id,
+    claims.academy_id,
+    claims.academy_slug,
+    claims.agency_id,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      return String(raw);
+    }
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  return "";
 }
 
 export function verifyNuvolaLaunchToken(
@@ -305,17 +326,14 @@ export function verifyNuvolaLaunchToken(
     return result;
   }
 
-  const academyId =
-    typeof result.claims.academy_id === "string" && result.claims.academy_id.trim().length > 0
-      ? result.claims.academy_id.trim()
-      : typeof result.claims.academy_slug === "string" && result.claims.academy_slug.trim().length > 0
-        ? result.claims.academy_slug.trim()
-        : "";
+  const academyId = resolveCanonicalAcademyOrCorpId(
+    result.claims as unknown as Record<string, unknown>
+  );
 
   if (!academyId) {
     return {
       ok: false,
-      error: "Launch token is missing required academy_id claim.",
+      error: "Launch token is missing required corporation_id / academy_id claim.",
       code: "academy_missing",
       status: 401,
     };
@@ -339,12 +357,18 @@ export function verifyNuvolaCallToken(
     return result;
   }
 
-  const academyId =
-    typeof result.claims.academy_id === "string" && result.claims.academy_id.trim().length > 0
-      ? result.claims.academy_id.trim()
-      : typeof result.claims.academy_slug === "string" && result.claims.academy_slug.trim().length > 0
-        ? result.claims.academy_slug.trim()
-        : "nuvola-academy";
+  const academyId = resolveCanonicalAcademyOrCorpId(
+    result.claims as unknown as Record<string, unknown>
+  );
+
+  if (!academyId) {
+    return {
+      ok: false,
+      error: "Call token is missing required corporation_id / academy_id claim.",
+      code: "academy_missing",
+      status: 401,
+    };
+  }
 
   return {
     ok: true,
@@ -362,7 +386,9 @@ export function createNuvolaSessionToken(
   const now = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
   const ttl = options?.ttlSeconds ?? DEFAULT_SESSION_TTL_SECONDS;
 
-  const academyId = launchClaims.academy_id;
+  const academyId = resolveCanonicalAcademyOrCorpId(
+    launchClaims as unknown as Record<string, unknown>
+  ) || String(launchClaims.academy_id);
   const academySlug =
     typeof launchClaims.academy_slug === "string" && launchClaims.academy_slug.trim()
       ? launchClaims.academy_slug.trim()
@@ -370,11 +396,15 @@ export function createNuvolaSessionToken(
   const academyName =
     typeof launchClaims.academy_name === "string" && launchClaims.academy_name.trim()
       ? launchClaims.academy_name.trim()
-      : "Nuvola Law Enforcement Academy";
+      : typeof launchClaims.corporation_name === "string" && launchClaims.corporation_name.trim()
+        ? launchClaims.corporation_name.trim()
+        : "Nuvola Law Enforcement Academy";
   const agencyId =
     typeof launchClaims.agency_id === "string" && launchClaims.agency_id.trim()
       ? launchClaims.agency_id.trim()
-      : academySlug;
+      : typeof launchClaims.agency_id === "number" && Number.isFinite(launchClaims.agency_id)
+        ? String(launchClaims.agency_id)
+        : academySlug;
   const agencyName =
     typeof launchClaims.agency_name === "string" && launchClaims.agency_name.trim()
       ? launchClaims.agency_name.trim()
@@ -396,14 +426,17 @@ export function createNuvolaSessionToken(
   const sub =
     typeof launchClaims.sub === "string" && launchClaims.sub.trim()
       ? launchClaims.sub.trim()
-      : typeof launchClaims.user_id === "string" && launchClaims.user_id.trim()
-        ? launchClaims.user_id.trim()
+      : launchClaims.user_id !== undefined && String(launchClaims.user_id).trim()
+        ? String(launchClaims.user_id).trim()
         : `${academyId}:${role}`;
 
   const sessionClaims: NuvolaSessionClaims = {
     sub,
     purpose: NUVOLA_SESSION_PURPOSE,
     plugin_slug: NUVOLA_PLUGIN_SLUG,
+    ...(launchClaims.corporation_id !== undefined
+      ? { corporation_id: launchClaims.corporation_id }
+      : {}),
     academy_id: academyId,
     academy_slug: academySlug,
     academy_name: academyName,

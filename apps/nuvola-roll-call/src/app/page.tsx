@@ -1,56 +1,63 @@
 import { cookies } from "next/headers";
 import RollCallWorkspace, { type SupervisorContext } from "../components/RollCallWorkspace.tsx";
 import {
+  getSandboxSeedPreview,
   getStoreStats,
   listAttendance,
   listBriefings,
   listReceipts,
 } from "../lib/briefings/store.ts";
 import {
-  NUVOLA_SESSION_COOKIE,
-  verifyNuvolaSessionToken,
-} from "../lib/nuvola/token.ts";
+  SANDBOX_COOKIE_NAME,
+  isValidSandboxSid,
+  resolveSsrRuntimeFromCookies,
+} from "../lib/nuvola/runtime.ts";
+import { NUVOLA_SESSION_COOKIE } from "../lib/nuvola/token.ts";
 
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
   const cookieStore = await cookies();
   const rawSessionCookie = cookieStore.get(NUVOLA_SESSION_COOKIE)?.value;
+  const rawSandboxCookie = cookieStore.get(SANDBOX_COOKIE_NAME)?.value;
 
-  let supervisor: SupervisorContext = {
-    authenticated: false,
-    mode: "demo_supervisor",
-    user_name: "Sgt. Elena Morales (Demo Mode)",
-    user_email: "emorales@classenpd.example.gov",
-    corporation_name: "Classen Police Department (Preview)",
-    membership: "supervisor",
-    granted_scopes: ["courses.read", "members.read", "member_data.write"],
+  const ctx = resolveSsrRuntimeFromCookies({
+    rawSessionCookie,
+    rawSandboxCookie,
+  });
+
+  const supervisor: SupervisorContext = {
+    authenticated: ctx.authenticated,
+    mode: ctx.mode,
+    user_name: ctx.userName,
+    user_email: ctx.userEmail,
+    corporation_name: ctx.corporationName,
+    membership: ctx.membership,
+    granted_scopes: ctx.grantedScopes,
   };
 
-  if (rawSessionCookie) {
-    try {
-      const claims = verifyNuvolaSessionToken(decodeURIComponent(rawSessionCookie));
-      supervisor = {
-        authenticated: true,
-        mode: "nuvola_sso",
-        user_name: claims.user_name,
-        user_email: claims.user_email,
-        corporation_name: claims.corporation_name,
-        membership: claims.membership,
-        granted_scopes: claims.granted_scopes,
-      };
-    } catch {
-      // Invalid or expired session cookie falls back cleanly to Preview / Demo Supervisor Mode
-    }
+  // Avoid allocating an LRU slot for un-cookied initial SSR probes; once browser hydrates,
+  // nuvola_sandbox_sid is bound and persisted across reloads.
+  if (!ctx.authenticated && !isValidSandboxSid(rawSandboxCookie)) {
+    const preview = getSandboxSeedPreview();
+    return (
+      <RollCallWorkspace
+        initialSupervisor={supervisor}
+        initialBriefings={preview.briefings}
+        initialAttendance={preview.attendance}
+        initialReceipts={preview.receipts}
+        initialStats={preview.stats}
+      />
+    );
   }
 
   return (
     <RollCallWorkspace
       initialSupervisor={supervisor}
-      initialBriefings={listBriefings()}
-      initialAttendance={listAttendance()}
-      initialReceipts={listReceipts(40)}
-      initialStats={getStoreStats()}
+      initialBriefings={listBriefings(ctx.partitionKey)}
+      initialAttendance={listAttendance(ctx.partitionKey)}
+      initialReceipts={listReceipts(ctx.partitionKey, 40)}
+      initialStats={getStoreStats(ctx.partitionKey)}
     />
   );
 }

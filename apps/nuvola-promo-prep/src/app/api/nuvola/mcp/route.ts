@@ -1,10 +1,5 @@
-import {
-  NuvolaAuthError,
-  buildOfficerKey,
-  extractBearerToken,
-  hasScopes,
-  verifyNuvolaCallToken,
-} from "../../../../lib/nuvola/token.ts";
+import { NuvolaAuthError, hasScopes } from "../../../../lib/nuvola/token.ts";
+import { resolveNuvolaMcpContext } from "../../../../lib/nuvola/runtime.ts";
 import {
   generateMockQuiz,
   getOfficerReadiness,
@@ -26,7 +21,7 @@ interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_TOOLS: McpToolDefinition[] = [
+export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_promo_readiness",
     description:
@@ -168,24 +163,15 @@ export async function POST(request: Request): Promise<Response> {
 
   const reqId = body.id ?? null;
 
-  // Enforce Nuvola HS256 Call Token verification on every MCP request
-  const bearer = extractBearerToken(request.headers.get("authorization"));
-  if (!bearer) {
-    return rpcError(
-      reqId,
-      -32001,
-      "Unauthorized: missing Authorization Bearer Nuvola call token",
-      401,
-      { required_purpose: "nuvola:plugin:call" }
-    );
-  }
-
-  let claims;
+  let mcpCtx;
   try {
-    claims = verifyNuvolaCallToken(bearer);
+    mcpCtx = resolveNuvolaMcpContext(request);
   } catch (err) {
     if (err instanceof NuvolaAuthError) {
-      return rpcError(reqId, -32001, err.message, err.status, { code: err.code });
+      return rpcError(reqId, -32001, err.message, err.status, {
+        code: err.code,
+        required_purpose: "nuvola:plugin:call",
+      });
     }
     return rpcError(reqId, -32001, "Invalid Nuvola call token", 401);
   }
@@ -193,8 +179,6 @@ export async function POST(request: Request): Promise<Response> {
   if (body.jsonrpc !== "2.0" || typeof body.method !== "string") {
     return rpcError(reqId, -32600, "Invalid JSON-RPC 2.0 Request", 400);
   }
-
-  const officerKey = buildOfficerKey(claims.corporation_id, claims.user_id);
 
   switch (body.method) {
     case "initialize": {
@@ -208,11 +192,12 @@ export async function POST(request: Request): Promise<Response> {
           tools: {},
         },
         nuvolaContext: {
-          plugin_call_id: claims.plugin_call_id,
-          corporation_id: claims.corporation_id,
-          user_id: claims.user_id,
-          membership: claims.membership,
-          granted_scopes: claims.granted_scopes,
+          mode: mcpCtx.mode,
+          plugin_call_id: mcpCtx.pluginCallId,
+          tenant_key: mcpCtx.tenantKey,
+          user_id: mcpCtx.userId,
+          membership: mcpCtx.membership,
+          granted_scopes: mcpCtx.grantedScopes,
         },
       });
     }
@@ -247,7 +232,7 @@ export async function POST(request: Request): Promise<Response> {
         return rpcError(reqId, -32601, `Unknown MCP tool: ${toolName}`, 404);
       }
 
-      if (!hasScopes(claims.granted_scopes, tool.requiredScopes)) {
+      if (!hasScopes(mcpCtx.grantedScopes, tool.requiredScopes)) {
         return rpcError(
           reqId,
           -32003,
@@ -255,7 +240,7 @@ export async function POST(request: Request): Promise<Response> {
           403,
           {
             required_scopes: tool.requiredScopes,
-            granted_scopes: claims.granted_scopes,
+            granted_scopes: mcpCtx.grantedScopes,
           }
         );
       }
@@ -263,10 +248,13 @@ export async function POST(request: Request): Promise<Response> {
       try {
         if (tool.name === "get_promo_readiness") {
           const readiness = getOfficerReadiness(
-            officerKey,
+            mcpCtx.partitionKey,
+            mcpCtx.officerKey,
             typeof args.rank_track === "string" ? args.rank_track : undefined,
             {
-              officerName: typeof args.officer_name === "string" ? args.officer_name : undefined,
+              officerName:
+                typeof args.officer_name === "string" ? args.officer_name : mcpCtx.userName,
+              academyName: mcpCtx.corporationName,
             }
           );
           return rpcResult(reqId, {
@@ -279,7 +267,13 @@ export async function POST(request: Request): Promise<Response> {
           const rankTrack = typeof args.rank_track === "string" ? args.rank_track : "sergeant";
           const domain = typeof args.domain === "string" ? args.domain : "all";
           const count = typeof args.count === "number" ? args.count : 5;
-          const quiz = generateMockQuiz({ rankTrack, domain, count, officerKey });
+          const quiz = generateMockQuiz({
+            partitionKey: mcpCtx.partitionKey,
+            rankTrack,
+            domain,
+            count,
+            officerKey: mcpCtx.officerKey,
+          });
           return rpcResult(reqId, {
             content: [{ type: "text", text: JSON.stringify(quiz, null, 2) }],
             structuredContent: quiz,
@@ -289,25 +283,38 @@ export async function POST(request: Request): Promise<Response> {
         if (tool.name === "record_exam_attempt") {
           const scorePercent = Number(args.score_percent);
           if (!Number.isFinite(scorePercent) || scorePercent < 0 || scorePercent > 100) {
-            return rpcError(reqId, -32602, "Invalid params: score_percent must be a number between 0 and 100", 400);
+            return rpcError(
+              reqId,
+              -32602,
+              "Invalid params: score_percent must be a number between 0 and 100",
+              400
+            );
           }
 
           const rankTrack = typeof args.rank_track === "string" ? args.rank_track : "sergeant";
           const domainScores =
-            args.domain_scores && typeof args.domain_scores === "object" && !Array.isArray(args.domain_scores)
+            args.domain_scores &&
+            typeof args.domain_scores === "object" &&
+            !Array.isArray(args.domain_scores)
               ? (args.domain_scores as Partial<Record<PromoDomain, number>>)
               : undefined;
 
           const recorded = recordExamAttempt({
-            officerKey,
+            partitionKey: mcpCtx.partitionKey,
+            officerKey: mcpCtx.officerKey,
+            officerName: mcpCtx.userName,
+            academyName: mcpCtx.corporationName,
             rankTrack,
             scorePercent,
             correctCount: typeof args.correct_count === "number" ? args.correct_count : undefined,
             totalCount: typeof args.total_count === "number" ? args.total_count : undefined,
-            elapsedSeconds: typeof args.elapsed_seconds === "number" ? args.elapsed_seconds : undefined,
+            elapsedSeconds:
+              typeof args.elapsed_seconds === "number" ? args.elapsed_seconds : undefined,
             domainScores,
-            weakTopicDomain: typeof args.weak_topic_domain === "string" ? args.weak_topic_domain : undefined,
-            weakTopicCitation: typeof args.weak_topic_citation === "string" ? args.weak_topic_citation : undefined,
+            weakTopicDomain:
+              typeof args.weak_topic_domain === "string" ? args.weak_topic_domain : undefined,
+            weakTopicCitation:
+              typeof args.weak_topic_citation === "string" ? args.weak_topic_citation : undefined,
             source: "mcp_agent",
           });
 

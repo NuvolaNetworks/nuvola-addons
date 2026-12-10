@@ -102,6 +102,18 @@ export type PacketStatus =
   | "submitted"
   | "revision_requested";
 
+export interface PacketApprovalDraftPayload {
+  targetState: TargetStateCode;
+  targetAgency: string;
+  approvalRoute: ApprovalRouteId;
+  pricingTier: "$9/mo member" | "$29 one-time filing packet";
+  summary: string;
+  destination: string;
+  hoursClaimed: number;
+  coverSummary: string;
+  [key: string]: unknown;
+}
+
 export interface FilingPacket {
   id: string;
   createdAt: string;
@@ -128,6 +140,15 @@ export interface FilingPacket {
   certificateIds: string[];
   requiredSignatures: string[];
   submissionChecklist: string[];
+  coverSummary: string;
+  draftSource?: "amos_qwen4" | "deterministic_fallback";
+  initialDraft?: PacketApprovalDraftPayload;
+  initialDraftDigest?: string;
+  finalApproved?: PacketApprovalDraftPayload;
+  finalOutput?: PacketApprovalDraftPayload;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
+  citedProcedures?: string[];
   coverSheet: {
     packetId: string;
     preparedDate: string;
@@ -140,6 +161,7 @@ export interface FilingPacket {
     filingRoute: string;
     totalHoursClaimed: number;
     cycleRequirement: string;
+    coverSummary?: string;
   };
   crosswalkSummary: Array<{
     courseCode: string;
@@ -161,17 +183,29 @@ export interface ApprovalQueueItem {
   id: string;
   packetId: string;
   targetState: TargetStateCode;
+  targetAgency: string;
   postAuthority: string;
   officerName: string;
   summary: string;
+  coverSummary: string;
   destination: string;
   hoursClaimed: number;
   status: "pending_officer_signoff" | "approved_submitted" | "rejected_revision";
   createdAt: string;
+  initialDraft: PacketApprovalDraftPayload;
+  initialDraftDigest: string;
+  finalApproved?: PacketApprovalDraftPayload;
+  finalOutput?: PacketApprovalDraftPayload;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
+  citedProcedures: string[];
+  draftSource?: "amos_qwen4" | "deterministic_fallback";
   decidedAt?: string;
   decidedBy?: string;
   officerNote?: string;
+  rationale?: string;
   receiptHash?: string;
+  sha256?: string;
 }
 
 export interface ImmutableReceipt {
@@ -186,5 +220,7 @@ export interface ImmutableReceipt {
   targetState?: TargetStateCode;
   packetId?: string;
   summary: string;
+  sha256: string;
   receiptHash: string;
+  wasEdited?: boolean;
 }

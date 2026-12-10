@@ -1,46 +1,54 @@
 import {
-  buildOfficerKey,
-  readSessionFromRequest,
-} from "../../../lib/nuvola/token.ts";
+  handleNuvolaAuthError,
+  jsonWithNuvolaContext,
+  resolveNuvolaRequestContext,
+} from "../../../lib/nuvola/runtime.ts";
 import {
-  DEMO_OFFICER_KEY,
   getOfficerReadiness,
   listGovernanceState,
   listOralBoardScenarios,
 } from "../../../lib/promo/store.ts";
 
 export async function GET(request: Request): Promise<Response> {
-  const url = new URL(request.url);
-  const rankTrack = url.searchParams.get("rankTrack") ?? undefined;
-  const session = readSessionFromRequest(request);
+  try {
+    const ctx = resolveNuvolaRequestContext(request);
+    const url = new URL(request.url);
+    const rankTrack = url.searchParams.get("rankTrack") ?? undefined;
 
-  const officerKey = session
-    ? buildOfficerKey(session.corporation_id, session.user_id)
-    : DEMO_OFFICER_KEY;
+    const readiness = getOfficerReadiness(
+      ctx.partitionKey,
+      ctx.officerKey,
+      rankTrack,
+      ctx.mode === "authenticated"
+        ? { officerName: ctx.userName, academyName: ctx.corporationName }
+        : undefined
+    );
 
-  const readiness = getOfficerReadiness(officerKey, rankTrack, session
-    ? { officerName: session.user_name, academyName: session.corporation_name }
-    : undefined);
+    const scenarios = listOralBoardScenarios(readiness.rankTrack);
+    const governance = listGovernanceState(ctx.partitionKey);
 
-  const scenarios = listOralBoardScenarios(readiness.rankTrack);
-  const governance = listGovernanceState();
-
-  return Response.json({
-    ok: true,
-    mode: session ? "nuvola_sso" : "demo",
-    session: session
-      ? {
-          officerKey,
-          user_name: session.user_name,
-          user_email: session.user_email,
-          corporation_name: session.corporation_name,
-          membership: session.membership,
-          access_source: session.access_source,
-          granted_scopes: session.granted_scopes,
-        }
-      : null,
-    readiness,
-    oralBoardScenarios: scenarios,
-    governance,
-  });
+    return jsonWithNuvolaContext(ctx, {
+      ok: true,
+      session:
+        ctx.mode === "authenticated"
+          ? {
+              officerKey: ctx.officerKey,
+              tenantKey: ctx.tenantKey,
+              user_name: ctx.userName,
+              user_email: ctx.userEmail,
+              corporation_name: ctx.corporationName,
+              membership: ctx.membership,
+              access_source: ctx.accessSource,
+              granted_scopes: ctx.grantedScopes,
+            }
+          : null,
+      readiness,
+      oralBoardScenarios: scenarios,
+      governance,
+    });
+  } catch (err) {
+    const authRes = handleNuvolaAuthError(err);
+    if (authRes) return authRes;
+    return Response.json({ ok: false, error: "Failed to load readiness state" }, { status: 500 });
+  }
 }

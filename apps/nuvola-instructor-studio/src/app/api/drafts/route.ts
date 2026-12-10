@@ -7,50 +7,104 @@ import {
   parkDraftInApprovalQueue,
   updateDraftContent,
 } from "../../../lib/domain/store.ts";
-import { resolveSessionFromRequest } from "../../../lib/nuvola/token.ts";
+import {
+  jsonWithRuntime,
+  resolveRequestRuntime,
+  runtimeAuthErrorResponse,
+} from "../../../lib/nuvola/runtime.ts";
 import type { CourseModule, ExamQuestion } from "../../../lib/domain/types.ts";
 
-export async function GET(): Promise<Response> {
-  return Response.json({
+const INLINE_APPROVAL_EDIT_KEYS = [
+  "title",
+  "tcoleSubjectArea",
+  "targetCeHours",
+  "targetAudience",
+  "outlineNotes",
+  "statutoryReferences",
+  "learningObjectives",
+  "modules",
+  "examBank",
+] as const;
+
+function extractEditedPayloadFromBody(
+  body: Record<string, unknown>
+): Record<string, unknown> | null {
+  if (
+    body.editedPayload !== undefined &&
+    body.editedPayload !== null &&
+    typeof body.editedPayload === "object" &&
+    !Array.isArray(body.editedPayload)
+  ) {
+    return body.editedPayload as Record<string, unknown>;
+  }
+
+  const inlinePatch: Record<string, unknown> = {};
+  let hasInline = false;
+  for (const key of INLINE_APPROVAL_EDIT_KEYS) {
+    if (body[key] !== undefined) {
+      inlinePatch[key] = body[key];
+      hasInline = true;
+    }
+  }
+  return hasInline ? inlinePatch : null;
+}
+
+export async function GET(request?: Request): Promise<Response> {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return runtimeAuthErrorResponse(err);
+  }
+
+  return jsonWithRuntime(ctx, {
     ok: true,
-    drafts: listDrafts(),
-    receipts: listReceipts(),
-    summary: getStudioSummary(),
+    drafts: listDrafts(ctx.partitionKey),
+    receipts: listReceipts(ctx.partitionKey),
+    summary: getStudioSummary(ctx.partitionKey),
   });
 }
 
 export async function POST(request: Request): Promise<Response> {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return runtimeAuthErrorResponse(err);
+  }
+
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ ok: false, error: "Invalid JSON body." }, { status: 400 });
+    return jsonWithRuntime(ctx, { ok: false, error: "Invalid JSON body." }, 400);
   }
 
   const demandId = typeof body.demandId === "string" ? body.demandId.trim() : undefined;
   const title = typeof body.title === "string" ? body.title.trim() : undefined;
 
   if (!demandId && !title) {
-    return Response.json(
+    return jsonWithRuntime(
+      ctx,
       { ok: false, error: "Provide either 'demandId' or 'title' to create a TCOLE course draft." },
-      { status: 400 }
+      400
     );
   }
 
-  const session = resolveSessionFromRequest(request);
-  const academyId = session.authenticated ? session.session.academy_id : "classen-academy-demo";
-  const instructorName = session.authenticated
-    ? session.session.user_name
+  // NEVER allow request body to override authenticated corporation_id / academy_id
+  const academyId = ctx.authenticated ? ctx.tenantKey : ctx.partitionKey;
+  const instructorName = ctx.authenticated
+    ? ctx.instructorName
     : typeof body.instructorName === "string" && body.instructorName.trim()
       ? body.instructorName.trim()
-      : "Sgt. Jordan Ramirez (Demo TCOLE SME)";
-  const instructorEmail = session.authenticated
-    ? session.session.user_email
+      : ctx.instructorName;
+  const instructorEmail = ctx.authenticated
+    ? ctx.instructorEmail
     : typeof body.instructorEmail === "string" && body.instructorEmail.trim()
       ? body.instructorEmail.trim()
-      : "j.ramirez@nuvolaacademy.com";
+      : ctx.instructorEmail;
 
-  const draft = createDraftFromInput({
+  const draft = await createDraftFromInput(ctx.partitionKey, {
     demandId,
     title,
     tcoleSubjectArea:
@@ -67,76 +121,97 @@ export async function POST(request: Request): Promise<Response> {
     academyId,
     instructorName,
     instructorEmail,
+    runtime: ctx,
   });
 
-  return Response.json(
+  return jsonWithRuntime(
+    ctx,
     {
       ok: true,
       draft,
-      summary: getStudioSummary(),
+      summary: getStudioSummary(ctx.partitionKey),
     },
-    { status: 201 }
+    201
   );
 }
 
 export async function PATCH(request: Request): Promise<Response> {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return runtimeAuthErrorResponse(err);
+  }
+
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ ok: false, error: "Invalid JSON body." }, { status: 400 });
+    return jsonWithRuntime(ctx, { ok: false, error: "Invalid JSON body." }, 400);
   }
 
   const id = typeof body.id === "string" ? body.id.trim() : "";
   if (!id) {
-    return Response.json({ ok: false, error: "Draft 'id' is required." }, { status: 400 });
+    return jsonWithRuntime(ctx, { ok: false, error: "Draft 'id' is required." }, 400);
   }
 
-  const session = resolveSessionFromRequest(request);
-  const defaultActor = session.authenticated
-    ? session.session.user_name
+  const defaultActor = ctx.authenticated
+    ? ctx.instructorName
     : typeof body.actorName === "string" && body.actorName.trim()
       ? body.actorName.trim()
-      : "Sgt. Jordan Ramirez (TCOLE SME)";
+      : ctx.instructorName;
 
   const action = typeof body.action === "string" ? body.action : "update";
 
   if (action === "park_for_approval") {
-    const result = parkDraftInApprovalQueue(id, {
+    const result = parkDraftInApprovalQueue(ctx.partitionKey, id, {
       requestedBy: defaultActor,
       notes: typeof body.notes === "string" ? body.notes : undefined,
     });
     if (!result.ok) {
-      return Response.json(
+      return jsonWithRuntime(
+        ctx,
         { ok: false, error: result.error, draft: result.draft },
-        { status: result.status }
+        result.status
       );
     }
-    return Response.json({
+    return jsonWithRuntime(ctx, {
       ok: true,
       draft: result.draft,
-      summary: getStudioSummary(),
+      summary: getStudioSummary(ctx.partitionKey),
     });
   }
 
   if (action === "approve_and_queue" || action === "request_changes") {
-    const result = decideApprovalQueueItem(id, {
+    const editedPayload = extractEditedPayloadFromBody(body);
+    const notes =
+      typeof body.notes === "string"
+        ? body.notes
+        : typeof body.rationale === "string"
+          ? body.rationale
+          : undefined;
+
+    const result = decideApprovalQueueItem(ctx.partitionKey, id, {
       action,
       actorName: defaultActor,
-      notes: typeof body.notes === "string" ? body.notes : undefined,
+      notes,
+      editedPayload,
+      runtime: ctx,
     });
     if (!result.ok) {
-      return Response.json({ ok: false, error: result.error }, { status: result.status });
+      return jsonWithRuntime(ctx, { ok: false, error: result.error }, result.status);
     }
-    return Response.json({
+    return jsonWithRuntime(ctx, {
       ok: true,
       draft: result.draft,
       receipt: result.receipt,
-      summary: getStudioSummary(),
+      preferencePair: result.preferencePair,
+      wasEdited: result.preferencePair.wasEdited,
+      summary: getStudioSummary(ctx.partitionKey),
     });
   }
 
-  const updated = updateDraftContent(id, {
+  const updated = updateDraftContent(ctx.partitionKey, id, {
     title: typeof body.title === "string" ? body.title : undefined,
     tcoleSubjectArea:
       typeof body.tcoleSubjectArea === "string" ? body.tcoleSubjectArea : undefined,
@@ -155,12 +230,13 @@ export async function PATCH(request: Request): Promise<Response> {
   });
 
   if (!updated) {
-    return Response.json({ ok: false, error: `Draft '${id}' not found.` }, { status: 404 });
+    return jsonWithRuntime(ctx, { ok: false, error: `Draft '${id}' not found.` }, 404);
   }
 
-  return Response.json({
+  return jsonWithRuntime(ctx, {
     ok: true,
     draft: updated,
-    summary: getStudioSummary(),
+    wasEdited: Boolean(updated.wasEdited),
+    summary: getStudioSummary(ctx.partitionKey),
   });
 }

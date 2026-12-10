@@ -188,6 +188,25 @@ export function evaluateReciprocity(
   };
 }
 
+export function buildDeterministicCoverSummary(params: {
+  officerName: string;
+  badgeNumber: string;
+  originatingAgency: string;
+  targetAgency: string;
+  analysis: ReciprocityAnalysis;
+  approvalRouteLabel: string;
+}): string {
+  const { analysis } = params;
+  const state = analysis.targetState;
+  const totalClaimed = analysis.transferableHours + analysis.conditionalHours;
+  const gapNote =
+    analysis.missingTopics.length > 0
+      ? ` Note: ${analysis.missingTopics.length} state-mandated topic(s) (${analysis.missingTopics.map((t) => t.label).join(", ")}) remain scheduled for supplemental completion.`
+      : ` All mandatory ${state.name} POST topic categories are satisfied by verified Nuvola / TCOLE coursework.`;
+
+  return `${params.officerName} (Badge ${params.badgeNumber}, ${params.originatingAgency}) submits ${totalClaimed} continuing education credit hours (${analysis.transferableHours}h direct / IADLEST NCP + ${analysis.conditionalHours}h agency-verified) toward ${state.postAuthority} (${state.cycleLabel}) via ${params.approvalRouteLabel} for receiving agency ${params.targetAgency}.${gapNote}`;
+}
+
 export function buildPacketMarkdown(packet: Omit<FilingPacket, "markdown">): string {
   const crosswalkLines = packet.crosswalkSummary
     .map(
@@ -214,6 +233,8 @@ export function buildPacketMarkdown(packet: Omit<FilingPacket, "markdown">): str
 ---
 
 ## 1. Officer & Transfer Cover Sheet
+
+${packet.coverSummary}
 
 | Field | Value |
 | --- | --- |
@@ -268,6 +289,9 @@ export function buildFilingPacketDraft(params: {
   targetState: TargetStateCode;
   approvalRoute?: ApprovalRouteId;
   pricingTier?: "$9/mo member" | "$29 one-time filing packet";
+  coverSummary?: string;
+  draftSource?: "amos_qwen4" | "deterministic_fallback";
+  citedProcedures?: string[];
   analysis: ReciprocityAnalysis;
 }): FilingPacket {
   const { analysis } = params;
@@ -311,6 +335,17 @@ export function buildFilingPacketDraft(params: {
     );
   }
 
+  const coverSummary =
+    params.coverSummary?.trim() ||
+    buildDeterministicCoverSummary({
+      officerName: params.officerName,
+      badgeNumber: params.badgeNumber,
+      originatingAgency: params.originatingAgency,
+      targetAgency: params.targetAgency,
+      analysis,
+      approvalRouteLabel,
+    });
+
   const basePacket: Omit<FilingPacket, "markdown"> = {
     id: params.id,
     createdAt: params.nowIso,
@@ -337,6 +372,9 @@ export function buildFilingPacketDraft(params: {
     certificateIds: includedRows.map((r) => r.certificate.id),
     requiredSignatures,
     submissionChecklist,
+    coverSummary,
+    draftSource: params.draftSource ?? "deterministic_fallback",
+    citedProcedures: [...(params.citedProcedures ?? [])],
     coverSheet: {
       packetId: params.id,
       preparedDate: params.nowIso.slice(0, 10),
@@ -349,6 +387,7 @@ export function buildFilingPacketDraft(params: {
       filingRoute: approvalRouteLabel,
       totalHoursClaimed: analysis.projectedAcceptedHours,
       cycleRequirement: state.cycleLabel,
+      coverSummary,
     },
     crosswalkSummary: includedRows.map((row) => ({
       courseCode: row.certificate.courseCode,

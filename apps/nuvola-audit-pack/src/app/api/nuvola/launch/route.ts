@@ -1,4 +1,5 @@
 import {
+  NUVOLA_SESSION_COOKIE,
   buildSessionCookieHeader,
   createNuvolaSessionToken,
   verifyNuvolaLaunchToken,
@@ -16,7 +17,7 @@ function sanitizeReturnTo(raw: string | null): string {
 function exchangeLaunchToken(
   token: string,
   requestUrl: string,
-  mode: "redirect" | "json",
+  responseKind: "redirect" | "json",
   returnToRaw: string | null
 ): Response {
   const verified = verifyNuvolaLaunchToken(token);
@@ -36,7 +37,7 @@ function exchangeLaunchToken(
   const setCookie = buildSessionCookieHeader(sessionToken, { secure });
   const redirectPath = sanitizeReturnTo(returnToRaw);
 
-  if (mode === "redirect") {
+  if (responseKind === "redirect") {
     const location = new URL(redirectPath, requestUrl).toString();
     return new Response(null, {
       status: 302,
@@ -51,6 +52,7 @@ function exchangeLaunchToken(
   return Response.json(
     {
       ok: true,
+      mode: "authenticated",
       redirectTo: redirectPath,
       session: {
         academy_id: claims.academy_id,
@@ -76,7 +78,7 @@ function exchangeLaunchToken(
 
 export async function GET(request: Request): Promise<Response> {
   const url = new URL(request.url);
-  const token = url.searchParams.get("token") ?? "";
+  const token = url.searchParams.get("token") ?? url.searchParams.get("nuvola_token") ?? "";
   const returnTo = url.searchParams.get("returnTo");
 
   if (!token) {
@@ -100,17 +102,26 @@ export async function POST(request: Request): Promise<Response> {
 
   try {
     if (contentType.includes("application/json")) {
-      const body = (await request.json()) as { token?: unknown; returnTo?: unknown };
-      token = typeof body.token === "string" ? body.token : "";
+      const body = (await request.json()) as {
+        token?: unknown;
+        nuvola_token?: unknown;
+        returnTo?: unknown;
+      };
+      token =
+        typeof body.token === "string"
+          ? body.token
+          : typeof body.nuvola_token === "string"
+            ? body.nuvola_token
+            : "";
       returnTo = typeof body.returnTo === "string" ? body.returnTo : null;
     } else if (contentType.includes("application/x-www-form-urlencoded")) {
       const form = await request.formData();
-      token = String(form.get("token") ?? "");
+      token = String(form.get("token") ?? form.get("nuvola_token") ?? "");
       const rawReturn = form.get("returnTo");
       returnTo = typeof rawReturn === "string" ? rawReturn : null;
     } else {
       const url = new URL(request.url);
-      token = url.searchParams.get("token") ?? "";
+      token = url.searchParams.get("token") ?? url.searchParams.get("nuvola_token") ?? "";
       returnTo = url.searchParams.get("returnTo");
     }
   } catch {
@@ -128,4 +139,17 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   return exchangeLaunchToken(token, request.url, "json", returnTo);
+}
+
+export async function DELETE(): Promise<Response> {
+  return Response.json(
+    { ok: true, mode: "sandbox" },
+    {
+      status: 200,
+      headers: {
+        "Set-Cookie": `${NUVOLA_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+        "Cache-Control": "no-store",
+      },
+    }
+  );
 }

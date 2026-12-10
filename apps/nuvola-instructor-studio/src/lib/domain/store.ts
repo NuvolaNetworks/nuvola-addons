@@ -1,9 +1,23 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { evaluateTcoleCompliance, scaffoldTcoleCourse, slugifyTitle } from "./tcole.ts";
+import {
+  BoundedSandboxStore,
+  SANDBOX_MAX_SESSIONS,
+  SANDBOX_TTL_MS,
+  SANDBOX_TTL_SECONDS,
+  clearRecentEpisodes,
+  deepClone,
+  emitOrganismEpisode,
+  generateWithAmosQwen,
+  sha256Canonical,
+  type RuntimeContext,
+} from "../nuvola/runtime.ts";
 import type {
   CourseDraft,
+  CourseDraftPayload,
   CourseModule,
   DemandGap,
+  DemandUrgency,
   ExamQuestion,
   SubmissionReceipt,
 } from "./types.ts";
@@ -217,8 +231,104 @@ function buildSeedDemandGaps(): DemandGap[] {
   ];
 }
 
-function makeReceiptHash(payload: Record<string, unknown>): string {
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 24);
+export function extractCourseDraftPayload(
+  draft: Pick<
+    CourseDraft,
+    | "title"
+    | "tcoleSubjectArea"
+    | "targetCeHours"
+    | "targetAudience"
+    | "outlineNotes"
+    | "statutoryReferences"
+    | "learningObjectives"
+    | "modules"
+    | "examBank"
+  >
+): CourseDraftPayload {
+  return {
+    title: draft.title,
+    tcoleSubjectArea: draft.tcoleSubjectArea,
+    targetCeHours: draft.targetCeHours,
+    targetAudience: draft.targetAudience,
+    outlineNotes: draft.outlineNotes,
+    statutoryReferences: [...draft.statutoryReferences],
+    learningObjectives: [...draft.learningObjectives],
+    modules: deepClone(draft.modules),
+    examBank: deepClone(draft.examBank),
+  };
+}
+
+export function normalizeEditedCoursePayload(
+  base: CourseDraftPayload,
+  rawEdit: Record<string, unknown>
+): CourseDraftPayload {
+  const title =
+    typeof rawEdit.title === "string" && rawEdit.title.trim() ? rawEdit.title.trim() : base.title;
+  const tcoleSubjectArea =
+    typeof rawEdit.tcoleSubjectArea === "string" && rawEdit.tcoleSubjectArea.trim()
+      ? rawEdit.tcoleSubjectArea.trim()
+      : base.tcoleSubjectArea;
+  const targetCeHours =
+    typeof rawEdit.targetCeHours === "number" && Number.isFinite(rawEdit.targetCeHours)
+      ? Math.max(1, Math.min(8, Math.round(rawEdit.targetCeHours)))
+      : base.targetCeHours;
+  const targetAudience =
+    typeof rawEdit.targetAudience === "string" && rawEdit.targetAudience.trim()
+      ? rawEdit.targetAudience.trim()
+      : base.targetAudience;
+  const outlineNotes =
+    typeof rawEdit.outlineNotes === "string" ? rawEdit.outlineNotes.trim() : base.outlineNotes;
+  const statutoryReferences =
+    Array.isArray(rawEdit.statutoryReferences) &&
+    rawEdit.statutoryReferences.some((s) => typeof s === "string" && s.trim().length > 0)
+      ? rawEdit.statutoryReferences
+          .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          .map((s) => s.trim())
+      : [...base.statutoryReferences];
+  const learningObjectives =
+    Array.isArray(rawEdit.learningObjectives) &&
+    rawEdit.learningObjectives.some((s) => typeof s === "string" && s.trim().length > 0)
+      ? rawEdit.learningObjectives
+          .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          .map((s) => s.trim())
+      : [...base.learningObjectives];
+  const modules =
+    Array.isArray(rawEdit.modules) && rawEdit.modules.length > 0
+      ? deepClone(rawEdit.modules as CourseModule[])
+      : deepClone(base.modules);
+  const examBank =
+    Array.isArray(rawEdit.examBank) && rawEdit.examBank.length > 0
+      ? deepClone(rawEdit.examBank as ExamQuestion[])
+      : deepClone(base.examBank);
+
+  return {
+    title,
+    tcoleSubjectArea,
+    targetCeHours,
+    targetAudience,
+    outlineNotes,
+    statutoryReferences,
+    learningObjectives,
+    modules,
+    examBank,
+  };
+}
+
+function hydrateSeedDraft(draft: CourseDraft): CourseDraft {
+  const snap = extractCourseDraftPayload(draft);
+  const digest = sha256Canonical(snap);
+  return {
+    ...draft,
+    initialDraft: deepClone(snap),
+    initialDraftDigest: digest,
+    ...(draft.status === "queued_for_nuvola_review"
+      ? {
+          finalOutput: deepClone(snap),
+          finalOutputDigest: digest,
+          wasEdited: false,
+        }
+      : {}),
+  };
 }
 
 function buildSeedState(): StudioStoreState {
@@ -235,7 +345,7 @@ function buildSeedState(): StudioStoreState {
     instructorName: "Sgt. Jordan Ramirez (TCOLE Master Peace Officer)",
     instructorEmail: "j.ramirez@nuvolaacademy.com",
   });
-  const draft1: CourseDraft = {
+  const draft1: CourseDraft = hydrateSeedDraft({
     ...draft1Base,
     id: "draft-alzheimers-2026",
     status: "pending_approval",
@@ -245,7 +355,7 @@ function buildSeedState(): StudioStoreState {
     parkedBy: "Nuvola Course Studio MCP Agent",
     reviewNotes:
       "Passed 100/100 TCOLE compliance audit. Parked in Instructor Approval Queue awaiting explicit SME sign-off before submitting to Nuvola Academy.",
-  };
+  });
 
   // Seed 2: Active Draft in Studio (instructor still iterating on a 4-hour course)
   const draft2Base = scaffoldTcoleCourse({
@@ -258,13 +368,13 @@ function buildSeedState(): StudioStoreState {
     instructorName: "Det. Elena Vance (Digital Forensics SME)",
     instructorEmail: "e.vance@nuvolaacademy.com",
   });
-  const draft2: CourseDraft = {
+  const draft2: CourseDraft = hydrateSeedDraft({
     ...draft2Base,
     id: "draft-digital-evidence-2026",
     status: "draft",
     createdAt: "2026-12-08T09:15:00Z",
     updatedAt: "2026-12-09T10:05:00Z",
-  };
+  });
 
   // Seed 3: Already Approved & Queued for Nuvola Review with an immutable receipt
   const draft3Base = scaffoldTcoleCourse({
@@ -279,7 +389,7 @@ function buildSeedState(): StudioStoreState {
   });
   const receiptId = "rcpt-nuv-20261208-001";
   const nuvolaQueueRef = "NUV-REV-2026-8841";
-  const draft3: CourseDraft = {
+  const draft3: CourseDraft = hydrateSeedDraft({
     ...draft3Base,
     id: "draft-courtroom-testimony-2026",
     status: "queued_for_nuvola_review",
@@ -291,15 +401,18 @@ function buildSeedState(): StudioStoreState {
     approvedBy: "Lt. Marcus Chen (TCOLE Instructor #88412)",
     approvalReceiptId: receiptId,
     reviewNotes: "Verified statutory citations and DWI cross-exam scenarios. Approved for Nuvola SME Review Queue.",
-  };
+  });
 
   const receipt1: SubmissionReceipt = {
     id: receiptId,
-    receiptHash: makeReceiptHash({
+    receiptHash: sha256Canonical({
       receiptId,
       draftId: draft3.id,
       nuvolaQueueRef,
       approvedBy: draft3.approvedBy,
+      initialDraftDigest: draft3.initialDraftDigest,
+      finalOutputDigest: draft3.finalOutputDigest,
+      wasEdited: false,
       complianceScore: draft3.compliance.overallScore,
       createdAt: "2026-12-08T18:45:00Z",
     }),
@@ -316,6 +429,9 @@ function buildSeedState(): StudioStoreState {
     status: "queued_for_nuvola_review",
     notes: draft3.reviewNotes ?? "",
     createdAt: "2026-12-08T18:45:00Z",
+    initialDraftDigest: draft3.initialDraftDigest,
+    finalOutputDigest: draft3.finalOutputDigest,
+    wasEdited: false,
     packageSummary: {
       moduleCount: draft3.modules.length,
       totalMinutes: draft3.compliance.totalModuleMinutes,
@@ -332,28 +448,90 @@ function buildSeedState(): StudioStoreState {
   };
 }
 
+function buildTenantInitialState(): StudioStoreState {
+  // Authenticated tenant starts strictly isolated with zero cross-agency drafts or receipts
+  return {
+    demandGaps: buildSeedDemandGaps(),
+    drafts: [],
+    receipts: [],
+  };
+}
+
+interface PartitionedStudioStores {
+  tenants: Map<string, StudioStoreState>;
+  sandboxes: BoundedSandboxStore<StudioStoreState>;
+}
+
 const globalForStudio = globalThis as unknown as {
-  __nuvolaInstructorStudioStore?: StudioStoreState;
+  __nuvolaInstructorStudioPartitions?: PartitionedStudioStores;
 };
 
-function getStore(): StudioStoreState {
-  if (!globalForStudio.__nuvolaInstructorStudioStore) {
-    globalForStudio.__nuvolaInstructorStudioStore = buildSeedState();
+function getPartitions(): PartitionedStudioStores {
+  if (!globalForStudio.__nuvolaInstructorStudioPartitions) {
+    globalForStudio.__nuvolaInstructorStudioPartitions = {
+      tenants: new Map<string, StudioStoreState>(),
+      sandboxes: new BoundedSandboxStore<StudioStoreState>(
+        SANDBOX_MAX_SESSIONS,
+        SANDBOX_TTL_MS
+      ),
+    };
   }
-  return globalForStudio.__nuvolaInstructorStudioStore;
+  return globalForStudio.__nuvolaInstructorStudioPartitions;
+}
+
+function getStore(partitionKey: string): StudioStoreState {
+  const partitions = getPartitions();
+  if (partitionKey.startsWith("tenant:")) {
+    let existing = partitions.tenants.get(partitionKey);
+    if (!existing) {
+      existing = buildTenantInitialState();
+      partitions.tenants.set(partitionKey, existing);
+    }
+    return existing;
+  }
+
+  const sandboxKey = partitionKey.startsWith("sandbox:")
+    ? partitionKey
+    : `sandbox:${partitionKey}`;
+  return partitions.sandboxes.getOrCreate(sandboxKey, () => buildSeedState());
 }
 
 export function resetStore(): void {
-  globalForStudio.__nuvolaInstructorStudioStore = buildSeedState();
+  const partitions = getPartitions();
+  partitions.tenants.clear();
+  partitions.sandboxes.clear();
+  clearRecentEpisodes();
 }
 
-export function listDemandRadar(filters?: {
-  subjectArea?: string;
-  urgency?: string;
-  minDemandScore?: number;
-  limit?: number;
-}): DemandGap[] {
-  let items = [...getStore().demandGaps];
+export function getPartitionDiagnostics() {
+  const partitions = getPartitions();
+  return {
+    activeTenantCount: partitions.tenants.size,
+    activeSandboxSessions: partitions.sandboxes.size,
+    maxSandboxSessions: SANDBOX_MAX_SESSIONS,
+    sandboxTtlSeconds: SANDBOX_TTL_SECONDS,
+  };
+}
+
+export function getSandboxSeedPreview() {
+  const seed = buildSeedState();
+  return {
+    demandGaps: seed.demandGaps,
+    drafts: seed.drafts,
+    receipts: seed.receipts,
+  };
+}
+
+export function listDemandRadar(
+  partitionKey: string,
+  filters?: {
+    subjectArea?: string;
+    urgency?: string;
+    minDemandScore?: number;
+    limit?: number;
+  }
+): DemandGap[] {
+  let items = [...getStore(partitionKey).demandGaps];
   if (filters?.subjectArea && filters.subjectArea !== "All") {
     const target = filters.subjectArea.toLowerCase();
     items = items.filter((item) => item.tcoleSubjectArea.toLowerCase().includes(target));
@@ -371,66 +549,217 @@ export function listDemandRadar(filters?: {
   return items;
 }
 
-export function getDemandById(id: string): DemandGap | undefined {
-  return getStore().demandGaps.find((item) => item.id === id || item.slug === id);
+export function getDemandById(partitionKey: string, id: string): DemandGap | undefined {
+  return getStore(partitionKey).demandGaps.find((item) => item.id === id || item.slug === id);
 }
 
-export function listDrafts(): CourseDraft[] {
-  return [...getStore().drafts].sort(
+export function createDemandSubmission(
+  partitionKey: string,
+  input: {
+    title: string;
+    tcoleSubjectArea?: string;
+    targetCeHours?: number;
+    urgency?: DemandUrgency;
+    targetAudience?: string;
+    statutoryHooks?: string[];
+    learnerPainPoints?: string[];
+  }
+): DemandGap {
+  const store = getStore(partitionKey);
+  const title = input.title.trim();
+  const targetCeHours = Math.max(1, Math.min(8, Number(input.targetCeHours) || 2));
+  const slug = slugifyTitle(title) || `demand-${randomUUID().slice(0, 6)}`;
+  const urgency: DemandUrgency =
+    input.urgency === "critical" || input.urgency === "high" || input.urgency === "rising"
+      ? input.urgency
+      : "high";
+
+  const gap: DemandGap = {
+    id: `dem-${randomUUID().slice(0, 8)}`,
+    slug,
+    title,
+    tcoleSubjectArea: input.tcoleSubjectArea?.trim() || "State & Federal Legislative Updates",
+    tcoleCourseCodeHint: `TCOLE-REQ-${targetCeHours}00`,
+    demandScore: urgency === "critical" ? 95 : urgency === "high" ? 89 : 80,
+    learnerRequests: 1,
+    agencyRequests: 1,
+    targetCeHours,
+    estimatedMonthlyPoolUsd: Math.round((380 + targetCeHours * 185) / 10) * 10,
+    reviewBountyUsd: targetCeHours >= 4 ? 350 : 200,
+    urgency,
+    targetAudience:
+      input.targetAudience?.trim() ||
+      "Texas Peace Officers, Patrol Supervisors & Field Training Officers",
+    statutoryHooks:
+      input.statutoryHooks && input.statutoryHooks.length > 0
+        ? input.statutoryHooks
+        : ["Tex. Occ. Code § 1701.253", "37 TAC § 218.3"],
+    learnerPainPoints:
+      input.learnerPainPoints && input.learnerPainPoints.length > 0
+        ? input.learnerPainPoints
+        : [`Agency requested structured ${targetCeHours}-hour TCOLE curriculum for ${title}.`],
+    suggestedObjectives: [
+      `Identify binding Texas statutory mandates governing ${title}.`,
+      `Analyze patrol risk factors and evidentiary documentation requirements.`,
+      `Apply TCOLE-compliant operational decision trees in realistic field scenarios.`,
+      `Document statutory predicates cleanly in RMS narratives and supervisory reviews.`,
+    ],
+    updatedAt: new Date().toISOString(),
+  };
+
+  store.demandGaps.unshift(gap);
+  return gap;
+}
+
+export function listDrafts(partitionKey: string): CourseDraft[] {
+  return [...getStore(partitionKey).drafts].sort(
     (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
   );
 }
 
-export function getDraftById(id: string): CourseDraft | undefined {
-  return getStore().drafts.find((item) => item.id === id);
+export function getDraftById(partitionKey: string, id: string): CourseDraft | undefined {
+  return getStore(partitionKey).drafts.find((item) => item.id === id);
 }
 
-export function listReceipts(): SubmissionReceipt[] {
-  return [...getStore().receipts].sort(
+export function listReceipts(partitionKey: string): SubmissionReceipt[] {
+  return [...getStore(partitionKey).receipts].sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
   );
 }
 
-export function createDraftFromInput(input: {
-  demandId?: string;
-  title?: string;
-  tcoleSubjectArea?: string;
-  targetCeHours?: number;
-  outlineNotes?: string;
-  targetAudience?: string;
-  statutoryReferences?: string[];
-  learningObjectives?: string[];
-  academyId?: string;
-  instructorName?: string;
-  instructorEmail?: string;
-}): CourseDraft {
-  const sourceDemand = input.demandId ? getDemandById(input.demandId) : undefined;
-  const title = input.title?.trim() || sourceDemand?.title || "Untitled TCOLE Continuing Education Course";
+export async function createDraftFromInput(
+  partitionKey: string,
+  input: {
+    demandId?: string;
+    title?: string;
+    tcoleSubjectArea?: string;
+    targetCeHours?: number;
+    outlineNotes?: string;
+    targetAudience?: string;
+    statutoryReferences?: string[];
+    learningObjectives?: string[];
+    academyId?: string;
+    instructorName?: string;
+    instructorEmail?: string;
+    runtime?: RuntimeContext;
+  }
+): Promise<CourseDraft> {
+  const sourceDemand = input.demandId ? getDemandById(partitionKey, input.demandId) : undefined;
+  const title =
+    input.title?.trim() || sourceDemand?.title || "Untitled TCOLE Continuing Education Course";
   const targetCeHours = Number(input.targetCeHours ?? sourceDemand?.targetCeHours ?? 2);
+  const resolvedAcademyId = input.runtime?.authenticated
+    ? input.runtime.tenantKey
+    : input.academyId?.trim() || partitionKey;
 
-  const scaffolded = scaffoldTcoleCourse({
-    title,
-    tcoleSubjectArea: input.tcoleSubjectArea || sourceDemand?.tcoleSubjectArea,
-    targetCeHours,
-    outlineNotes: input.outlineNotes,
-    targetAudience: input.targetAudience || sourceDemand?.targetAudience,
-    statutoryReferences: input.statutoryReferences,
-    learningObjectives: input.learningObjectives,
-    sourceDemand,
-    academyId: input.academyId,
-    instructorName: input.instructorName,
-    instructorEmail: input.instructorEmail,
+  const buildDeterministicBase = () =>
+    scaffoldTcoleCourse({
+      title,
+      tcoleSubjectArea: input.tcoleSubjectArea || sourceDemand?.tcoleSubjectArea,
+      targetCeHours,
+      outlineNotes: input.outlineNotes,
+      targetAudience: input.targetAudience || sourceDemand?.targetAudience,
+      statutoryReferences: input.statutoryReferences,
+      learningObjectives: input.learningObjectives,
+      sourceDemand,
+      academyId: resolvedAcademyId,
+      instructorName: input.instructorName,
+      instructorEmail: input.instructorEmail,
+    });
+
+  const qwenResult = await generateWithAmosQwen({
+    taskFamily: "tcole_syllabus_scaffolding",
+    mode: input.runtime?.mode ?? "sandbox",
+    forwardAuthHeader: input.runtime?.forwardAuthHeader,
+    forwardAmosIdentity: input.runtime?.forwardAmosIdentity,
+    systemPrompt:
+      "You are a Texas TCOLE Master Peace Officer curriculum designer scaffolding a compliant continuing-education syllabus. Respond ONLY with valid JSON containing optional overrides: outlineNotes (string), statutoryReferences (array of >=2 formal Texas/federal statute citations), learningObjectives (array of >=4 measurable objectives beginning with Bloom verbs like Identify, Analyze, Apply, Document, Evaluate).",
+    userPrompt: JSON.stringify({
+      title,
+      tcoleSubjectArea:
+        input.tcoleSubjectArea ||
+        sourceDemand?.tcoleSubjectArea ||
+        "State & Federal Legislative Updates",
+      targetCeHours,
+      outlineNotes: input.outlineNotes || "",
+      targetAudience: input.targetAudience || sourceDemand?.targetAudience || "",
+    }),
+    fallback: buildDeterministicBase,
+    parseResponse: (rawContent, fallbackDraft) => {
+      try {
+        const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+
+        const qwenObjectives = Array.isArray(parsed.learningObjectives)
+          ? parsed.learningObjectives
+              .filter((o): o is string => typeof o === "string" && o.trim().length >= 12)
+              .map((o) => o.trim())
+          : [];
+        const qwenStatutes = Array.isArray(parsed.statutoryReferences)
+          ? parsed.statutoryReferences
+              .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+              .map((s) => s.trim())
+          : [];
+        const qwenOutline =
+          typeof parsed.outlineNotes === "string" && parsed.outlineNotes.trim()
+            ? parsed.outlineNotes.trim()
+            : fallbackDraft.outlineNotes;
+
+        const candidateObjectives =
+          input.learningObjectives && input.learningObjectives.length >= 4
+            ? fallbackDraft.learningObjectives
+            : qwenObjectives.length >= 4
+              ? qwenObjectives
+              : fallbackDraft.learningObjectives;
+        const candidateStatutes =
+          input.statutoryReferences && input.statutoryReferences.length >= 2
+            ? fallbackDraft.statutoryReferences
+            : qwenStatutes.length >= 2
+              ? qwenStatutes
+              : fallbackDraft.statutoryReferences;
+
+        const candidateCompliance = evaluateTcoleCompliance({
+          targetCeHours: fallbackDraft.targetCeHours,
+          learningObjectives: candidateObjectives,
+          modules: fallbackDraft.modules,
+          examBank: fallbackDraft.examBank,
+          statutoryReferences: candidateStatutes,
+        });
+
+        if (!candidateCompliance.readyForSubmission) {
+          return fallbackDraft;
+        }
+
+        return {
+          ...fallbackDraft,
+          outlineNotes: qwenOutline,
+          learningObjectives: candidateObjectives,
+          statutoryReferences: candidateStatutes,
+          compliance: candidateCompliance,
+        };
+      } catch {
+        return null;
+      }
+    },
   });
 
   const nowIso = new Date().toISOString();
+  const initialDraftPayload = extractCourseDraftPayload(qwenResult.output);
+  const initialDraftDigest = sha256Canonical(initialDraftPayload);
+
   const draft: CourseDraft = {
-    ...scaffolded,
+    ...qwenResult.output,
+    academyId: resolvedAcademyId,
     id: `draft-${randomUUID().slice(0, 8)}`,
     createdAt: nowIso,
     updatedAt: nowIso,
+    initialDraft: deepClone(initialDraftPayload),
+    initialDraftDigest,
+    citedProcedures: [...qwenResult.citedProcedures],
+    draftingModel: qwenResult.model,
   };
 
-  getStore().drafts.unshift(draft);
+  getStore(partitionKey).drafts.unshift(draft);
   return draft;
 }
 
@@ -447,13 +776,23 @@ export interface UpdateDraftPatch {
   reviewNotes?: string;
 }
 
-export function updateDraftContent(id: string, patch: UpdateDraftPatch): CourseDraft | null {
-  const store = getStore();
+export function updateDraftContent(
+  partitionKey: string,
+  id: string,
+  patch: UpdateDraftPatch
+): CourseDraft | null {
+  const store = getStore(partitionKey);
   const idx = store.drafts.findIndex((d) => d.id === id);
   if (idx === -1) return null;
 
   const existing = store.drafts[idx];
-  const nextTitle = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+  const preservedInitialDraft =
+    existing.initialDraft ?? deepClone(extractCourseDraftPayload(existing));
+  const preservedInitialDigest =
+    existing.initialDraftDigest ?? sha256Canonical(preservedInitialDraft);
+
+  const nextTitle =
+    patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
   const nextCeHours =
     patch.targetCeHours !== undefined
       ? Math.max(1, Math.min(8, Number(patch.targetCeHours) || existing.targetCeHours))
@@ -485,19 +824,25 @@ export function updateDraftContent(id: string, patch: UpdateDraftPatch): CourseD
     examBank: nextExamBank,
     reviewNotes: patch.reviewNotes ?? existing.reviewNotes,
     compliance,
+    initialDraft: preservedInitialDraft,
+    initialDraftDigest: preservedInitialDigest,
     status: existing.status === "changes_requested" ? "draft" : existing.status,
     updatedAt: new Date().toISOString(),
   };
+
+  const currentDigest = sha256Canonical(extractCourseDraftPayload(updated));
+  updated.wasEdited = currentDigest !== preservedInitialDigest;
 
   store.drafts[idx] = updated;
   return updated;
 }
 
 export function parkDraftInApprovalQueue(
+  partitionKey: string,
   id: string,
   options: { requestedBy: string; notes?: string }
 ): { ok: true; draft: CourseDraft } | { ok: false; error: string; status: number; draft?: CourseDraft } {
-  const store = getStore();
+  const store = getStore(partitionKey);
   const idx = store.drafts.findIndex((d) => d.id === id);
   if (idx === -1) {
     return { ok: false, error: `Course draft '${id}' not found.`, status: 404 };
@@ -540,28 +885,54 @@ export function parkDraftInApprovalQueue(
 }
 
 export function decideApprovalQueueItem(
+  partitionKey: string,
   id: string,
   options: {
     action: "approve_and_queue" | "request_changes";
     actorName: string;
     notes?: string;
+    editedPayload?: Record<string, unknown> | null;
+    runtime?: RuntimeContext;
   }
 ):
-  | { ok: true; draft: CourseDraft; receipt: SubmissionReceipt }
+  | {
+      ok: true;
+      draft: CourseDraft;
+      receipt: SubmissionReceipt;
+      preferencePair: {
+        initialDraft: CourseDraftPayload;
+        initialDraftDigest: string;
+        finalOutput: CourseDraftPayload;
+        finalOutputDigest: string;
+        wasEdited: boolean;
+      };
+    }
   | { ok: false; error: string; status: number } {
-  const store = getStore();
+  const store = getStore(partitionKey);
   const idx = store.drafts.findIndex((d) => d.id === id);
   if (idx === -1) {
     return { ok: false, error: `Course draft '${id}' not found.`, status: 404 };
   }
 
-  const draft = store.drafts[idx];
+  const existing = store.drafts[idx];
+  const initialDraft =
+    existing.initialDraft != null
+      ? deepClone(existing.initialDraft)
+      : deepClone(extractCourseDraftPayload(existing));
+  const initialDraftDigest = existing.initialDraftDigest ?? sha256Canonical(initialDraft);
+
+  const currentSnap = extractCourseDraftPayload(existing);
+  const candidatePayload =
+    options.editedPayload != null && typeof options.editedPayload === "object"
+      ? normalizeEditedCoursePayload(currentSnap, options.editedPayload)
+      : currentSnap;
+
   const compliance = evaluateTcoleCompliance({
-    targetCeHours: draft.targetCeHours,
-    learningObjectives: draft.learningObjectives,
-    modules: draft.modules,
-    examBank: draft.examBank,
-    statutoryReferences: draft.statutoryReferences,
+    targetCeHours: candidatePayload.targetCeHours,
+    learningObjectives: candidatePayload.learningObjectives,
+    modules: candidatePayload.modules,
+    examBank: candidatePayload.examBank,
+    statutoryReferences: candidatePayload.statutoryReferences,
   });
 
   if (options.action === "approve_and_queue" && !compliance.readyForSubmission) {
@@ -572,6 +943,13 @@ export function decideApprovalQueueItem(
     };
   }
 
+  const finalOutput = deepClone(candidatePayload);
+  const finalOutputDigest = sha256Canonical(finalOutput);
+  const wasEdited =
+    options.editedPayload != null
+      ? finalOutputDigest !== initialDraftDigest
+      : Boolean(existing.wasEdited) || finalOutputDigest !== initialDraftDigest;
+
   const nowIso = new Date().toISOString();
   const receiptId = `rcpt-nuv-${randomUUID().slice(0, 8)}`;
   const nuvolaQueueRef =
@@ -581,52 +959,81 @@ export function decideApprovalQueueItem(
 
   const nextStatus =
     options.action === "approve_and_queue" ? "queued_for_nuvola_review" : "changes_requested";
+  const decision: "approved" | "rejected" =
+    options.action === "approve_and_queue" ? "approved" : "rejected";
 
   const receiptNotes =
     options.notes?.trim() ||
     (options.action === "approve_and_queue"
-      ? "Explicit SME sign-off recorded. Course package queued for Nuvola Academy curriculum & TCOLE review."
+      ? wasEdited
+        ? "Explicit SME edits & sign-off recorded. Course package queued for Nuvola Academy curriculum & TCOLE review."
+        : "Explicit SME sign-off recorded. Course package queued for Nuvola Academy curriculum & TCOLE review."
       : "Returned to Course Studio for instructor revisions before Nuvola review submission.");
+
+  const receiptHash = sha256Canonical({
+    receiptId,
+    draftId: existing.id,
+    academyId: existing.academyId,
+    nuvolaQueueRef,
+    actorName: options.actorName,
+    action: options.action,
+    decision,
+    initialDraftDigest,
+    finalOutputDigest,
+    wasEdited,
+    complianceScore: compliance.overallScore,
+    createdAt: nowIso,
+  });
 
   const receipt: SubmissionReceipt = {
     id: receiptId,
-    receiptHash: makeReceiptHash({
-      receiptId,
-      draftId: draft.id,
-      nuvolaQueueRef,
-      actorName: options.actorName,
-      action: options.action,
-      complianceScore: compliance.overallScore,
-      createdAt: nowIso,
-    }),
-    draftId: draft.id,
-    draftTitle: draft.title,
-    tcoleSubjectArea: draft.tcoleSubjectArea,
-    academyId: draft.academyId,
-    instructorName: draft.instructorName,
+    receiptHash,
+    draftId: existing.id,
+    draftTitle: finalOutput.title,
+    tcoleSubjectArea: finalOutput.tcoleSubjectArea,
+    academyId: existing.academyId,
+    instructorName: existing.instructorName,
     approvedBy: options.actorName,
-    targetCeHours: draft.targetCeHours,
+    targetCeHours: finalOutput.targetCeHours,
     complianceScore: compliance.overallScore,
     nuvolaQueueRef,
     action: options.action,
     status: nextStatus,
     notes: receiptNotes,
     createdAt: nowIso,
+    initialDraftDigest,
+    finalOutputDigest,
+    wasEdited,
     packageSummary: {
-      moduleCount: draft.modules.length,
+      moduleCount: finalOutput.modules.length,
       totalMinutes: compliance.totalModuleMinutes,
-      objectiveCount: draft.learningObjectives.length,
-      examQuestionCount: draft.examBank.length,
-      statutoryCitationCount: draft.statutoryReferences.length,
+      objectiveCount: finalOutput.learningObjectives.length,
+      examQuestionCount: finalOutput.examBank.length,
+      statutoryCitationCount: finalOutput.statutoryReferences.length,
     },
   };
 
   const updated: CourseDraft = {
-    ...draft,
+    ...existing,
+    title: finalOutput.title,
+    slug: slugifyTitle(finalOutput.title),
+    tcoleSubjectArea: finalOutput.tcoleSubjectArea,
+    targetCeHours: finalOutput.targetCeHours,
+    targetAudience: finalOutput.targetAudience,
+    outlineNotes: finalOutput.outlineNotes,
+    statutoryReferences: [...finalOutput.statutoryReferences],
+    learningObjectives: [...finalOutput.learningObjectives],
+    modules: deepClone(finalOutput.modules),
+    examBank: deepClone(finalOutput.examBank),
     compliance,
+    initialDraft,
+    initialDraftDigest,
+    finalOutput,
+    finalOutputDigest,
+    wasEdited,
     status: nextStatus,
-    queuedAt: options.action === "approve_and_queue" ? nowIso : draft.queuedAt,
-    approvedBy: options.action === "approve_and_queue" ? options.actorName : draft.approvedBy,
+    queuedAt: options.action === "approve_and_queue" ? nowIso : existing.queuedAt,
+    approvedBy: options.action === "approve_and_queue" ? options.actorName : existing.approvedBy,
     approvalReceiptId: receipt.id,
     reviewNotes: receiptNotes,
     updatedAt: nowIso,
@@ -635,11 +1042,38 @@ export function decideApprovalQueueItem(
   store.drafts[idx] = updated;
   store.receipts.unshift(receipt);
 
-  return { ok: true, draft: updated, receipt };
+  emitOrganismEpisode({
+    episodeKey: `${partitionKey}:draft:${existing.id}:${receiptId}`,
+    taskFamily: "tcole_syllabus_scaffolding",
+    objective: `${initialDraft.tcoleSubjectArea} (${initialDraft.targetCeHours} CE hrs): ${initialDraft.title}`,
+    initialDraft,
+    finalOutput,
+    wasEdited,
+    decision,
+    rationale: receiptNotes,
+    citedProcedures: existing.citedProcedures ?? [],
+    receiptHash,
+    mode: options.runtime?.mode ?? "sandbox",
+    forwardAuthHeader: options.runtime?.forwardAuthHeader,
+    forwardAmosIdentity: options.runtime?.forwardAmosIdentity,
+  });
+
+  return {
+    ok: true,
+    draft: updated,
+    receipt,
+    preferencePair: {
+      initialDraft,
+      initialDraftDigest,
+      finalOutput: deepClone(finalOutput),
+      finalOutputDigest,
+      wasEdited,
+    },
+  };
 }
 
-export function getStudioSummary() {
-  const store = getStore();
+export function getStudioSummary(partitionKey: string) {
+  const store = getStore(partitionKey);
   const totalDemandRequests = store.demandGaps.reduce((s, d) => s + d.learnerRequests, 0);
   const pendingApprovalCount = store.drafts.filter((d) => d.status === "pending_approval").length;
   const queuedCount = store.drafts.filter((d) => d.status === "queued_for_nuvola_review").length;

@@ -46,7 +46,7 @@ type WorkspaceTab = "readiness" | "exam" | "oral_board" | "governance";
 export function PromoCoachApp() {
   const [rankTrack, setRankTrack] = useState<RankTrack>("sergeant");
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("readiness");
-  const [mode, setMode] = useState<"nuvola_sso" | "demo">("demo");
+  const [mode, setMode] = useState<"authenticated" | "sandbox">("sandbox");
   const [session, setSession] = useState<ActiveSessionInfo | null>(null);
   const [readiness, setReadiness] = useState<PromoReadinessReport | null>(null);
   const [scenarios, setScenarios] = useState<OralBoardScenario[]>([]);
@@ -114,16 +114,16 @@ export function PromoCoachApp() {
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100">
-      {/* Top Preview / Nuvola SSO Session Banner */}
-      {mode === "demo" ? (
+      {/* Top Sandbox / Nuvola SSO Session Banner */}
+      {mode === "sandbox" ? (
         <div className="border-b border-amber-500/25 bg-gradient-to-r from-amber-500/15 via-slate-900 to-indigo-500/15">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs sm:px-6">
             <div className="flex items-center gap-2 text-amber-100">
               <span className="rounded-md border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 font-bold uppercase tracking-wider text-amber-300">
-                Preview / Officer Demo Mode
+                Live Sandbox · Isolated Session
               </span>
               <span className="text-slate-300">
-                Exploring with pre-seeded Classen-Buck officer readiness data. Launch through Nuvola Academy for verified HS256 SSO &amp; live agency syncing.
+                Exploring in an isolated per-session sandbox seeded with Classen-Buck officer readiness data. Launch through Nuvola Academy for verified HS256 SSO &amp; live agency syncing.
               </span>
             </div>
             <a
@@ -144,7 +144,7 @@ export function PromoCoachApp() {
               <div className="flex flex-wrap items-center gap-2 text-emerald-100">
                 <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 font-bold text-emerald-300">
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  Nuvola SSO Verified
+                  Nuvola SSO · Verified
                 </span>
                 <span className="font-semibold text-white">{session.user_name}</span>
                 <span className="text-emerald-200/80">· {session.corporation_name}</span>
@@ -190,6 +190,15 @@ export function PromoCoachApp() {
                 <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-300">
                   Nuvola Academy Add-on
                 </span>
+                {mode === "sandbox" ? (
+                  <span className="rounded-full border border-amber-400/35 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                    Live Sandbox · Isolated Session
+                  </span>
+                ) : (
+                  <span className="rounded-full border border-emerald-400/35 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                    Nuvola SSO · Verified
+                  </span>
+                )}
               </div>
               <p className="mt-1 text-xs text-slate-400 sm:text-sm">
                 Texas Penal Code, CCP, Constitutional Search &amp; Seizure, Supervision Policy &amp; Oral-Board Mastery for Classen-Buck, CLEAT, AACOG &amp; Lubbock PD.

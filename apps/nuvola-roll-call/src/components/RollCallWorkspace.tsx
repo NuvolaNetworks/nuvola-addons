@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Award,
@@ -9,6 +9,7 @@ import {
   ClipboardCheck,
   Clock,
   Download,
+  Edit3,
   ExternalLink,
   FileSpreadsheet,
   FileText,
@@ -37,12 +38,21 @@ import type {
 
 export interface SupervisorContext {
   authenticated: boolean;
-  mode: "nuvola_sso" | "demo_supervisor";
+  mode: "authenticated" | "sandbox";
   user_name: string;
   user_email: string;
   corporation_name: string;
   membership: string;
   granted_scopes: string[];
+}
+
+interface InlineBriefingEditState {
+  title: string;
+  summary: string;
+  talkingPointsText: string;
+  supervisorPrompt: string;
+  fieldTakeaway: string;
+  rationale: string;
 }
 
 export interface StoreStats {
@@ -179,6 +189,30 @@ export default function RollCallWorkspace({
     null
   );
   const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [inlineEdits, setInlineEdits] = useState<Record<string, InlineBriefingEditState>>({});
+
+  useEffect(() => {
+    if (initialSupervisor.mode === "sandbox") {
+      void fetch("/api/nuvola/session", { cache: "no-store" }).catch(() => undefined);
+    }
+  }, [initialSupervisor.mode]);
+
+  function openInlineEditor(briefing: RollCallBriefing) {
+    setInlineEdits((prev) => ({
+      ...prev,
+      [briefing.id]: prev[briefing.id] ?? {
+        title: briefing.title,
+        summary: briefing.summary,
+        talkingPointsText: briefing.talkingPoints.join("\n"),
+        supervisorPrompt: briefing.supervisorPrompt,
+        fieldTakeaway: briefing.fieldTakeaway,
+        rationale: "",
+      },
+    }));
+    setEditingDraftId(briefing.id);
+    setActiveTab("approvals");
+  }
 
   const filteredBriefings = useMemo(() => {
     return briefings.filter((b) => {
@@ -283,28 +317,55 @@ export default function RollCallWorkspace({
     }
   }
 
-  async function handleReviewBriefing(briefingId: string, action: "approve" | "reject") {
+  async function handleReviewBriefing(
+    briefingId: string,
+    action: "approve" | "reject",
+    useInlineEdits = false
+  ) {
     setReviewingId(briefingId);
     try {
+      const editState = useInlineEdits ? inlineEdits[briefingId] : undefined;
+      const requestBody: Record<string, unknown> = { action };
+      if (editState) {
+        const parsedPoints = editState.talkingPointsText
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        requestBody.editedPayload = {
+          title: editState.title.trim(),
+          summary: editState.summary.trim(),
+          talkingPoints: parsedPoints,
+          supervisorPrompt: editState.supervisorPrompt.trim(),
+          fieldTakeaway: editState.fieldTakeaway.trim(),
+        };
+        if (editState.rationale.trim()) {
+          requestBody.rationale = editState.rationale.trim();
+        }
+      }
+
       const res = await fetch(`/api/briefings/${encodeURIComponent(briefingId)}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify(requestBody),
       });
       const data = (await res.json()) as {
         ok?: boolean;
         briefing?: RollCallBriefing;
         receipt?: AuditReceipt;
+        wasEdited?: boolean;
       };
       if (res.ok && data.briefing) {
         await refreshAll();
+        setEditingDraftId((prev) => (prev === briefingId ? null : prev));
         if (action === "approve") {
           setSelectedBriefingId(data.briefing.id);
         }
         setToast({
           title:
             action === "approve"
-              ? "Approved for Patrol Roll Call"
+              ? data.wasEdited
+                ? "Edited & Approved for Patrol Roll Call (Preference Pair Saved)"
+                : "Approved for Patrol Roll Call"
               : "Draft Briefing Archived",
           detail: `${data.briefing.code} · ${data.briefing.title}`,
           receiptId: data.receipt?.id,
@@ -449,6 +510,17 @@ export default function RollCallWorkspace({
                 <span className="rounded-full bg-indigo-500/15 border border-indigo-500/30 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-300">
                   Nuvola Add-on · 5-Min Cards
                 </span>
+                {initialSupervisor.mode === "authenticated" ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    Nuvola SSO · Verified
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                    Live Sandbox · Isolated Session
+                  </span>
+                )}
               </div>
               <p className="text-xs sm:text-sm text-slate-400">
                 Patrol Sergeant &amp; FTO briefing scripts, TCOLE statutory refreshers, 3-question
@@ -739,19 +811,30 @@ export default function RollCallWorkspace({
 
                         <div className="flex items-center gap-2">
                           {activeBriefing.status === "pending_approval" ? (
-                            <button
-                              type="button"
-                              disabled={reviewingId === activeBriefing.id}
-                              onClick={() => handleReviewBriefing(activeBriefing.id, "approve")}
-                              className="no-print inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 transition disabled:opacity-50"
-                            >
-                              <ShieldCheck className="h-4 w-4" />
-                              Approve for Roll Call
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openInlineEditor(activeBriefing)}
+                                className="no-print inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/20 transition"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Edit Before Approve
+                              </button>
+                              <button
+                                type="button"
+                                disabled={reviewingId === activeBriefing.id}
+                                onClick={() => handleReviewBriefing(activeBriefing.id, "approve")}
+                                className="no-print inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 transition disabled:opacity-50"
+                              >
+                                <ShieldCheck className="h-4 w-4" />
+                                Approve for Roll Call
+                              </button>
+                            </>
                           ) : (
                             <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-xs font-semibold text-emerald-300">
                               <CheckCircle2 className="h-3.5 w-3.5" />
                               Approved · {activeBriefing.approvedBy ?? "Supervisor"}
+                              {activeBriefing.wasEdited ? " (Edited)" : ""}
                             </span>
                           )}
                         </div>
@@ -1249,6 +1332,8 @@ export default function RollCallWorkspace({
                 <div className="space-y-4">
                   {pendingBriefings.map((briefing) => {
                     const meta = TOPIC_META[briefing.topic];
+                    const isEditing = editingDraftId === briefing.id;
+                    const editForm = inlineEdits[briefing.id];
                     return (
                       <div
                         key={briefing.id}
@@ -1273,24 +1358,147 @@ export default function RollCallWorkspace({
                           </span>
                         </div>
 
-                        <div>
-                          <h3 className="text-base font-bold text-white">{briefing.title}</h3>
-                          <p className="text-xs text-slate-300 mt-1">{briefing.summary}</p>
-                        </div>
+                        {isEditing && editForm ? (
+                          <div className="rounded-xl border border-indigo-500/40 bg-slate-900/90 p-3.5 space-y-3">
+                            <div className="flex items-center justify-between">
+                              <p className="text-xs font-bold uppercase tracking-wider text-indigo-300">
+                                Edit Before Approve · Preserves (initial_draft, final_output) Pair
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => setEditingDraftId(null)}
+                                className="text-xs text-slate-400 hover:text-slate-200"
+                              >
+                                Cancel Edit
+                              </button>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Briefing Title
+                              </label>
+                              <input
+                                type="text"
+                                value={editForm.title}
+                                onChange={(e) =>
+                                  setInlineEdits((prev) => ({
+                                    ...prev,
+                                    [briefing.id]: { ...editForm, title: e.target.value },
+                                  }))
+                                }
+                                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Summary
+                              </label>
+                              <textarea
+                                rows={2}
+                                value={editForm.summary}
+                                onChange={(e) =>
+                                  setInlineEdits((prev) => ({
+                                    ...prev,
+                                    [briefing.id]: { ...editForm, summary: e.target.value },
+                                  }))
+                                }
+                                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Talking Points (one per line)
+                              </label>
+                              <textarea
+                                rows={4}
+                                value={editForm.talkingPointsText}
+                                onChange={(e) =>
+                                  setInlineEdits((prev) => ({
+                                    ...prev,
+                                    [briefing.id]: {
+                                      ...editForm,
+                                      talkingPointsText: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                60-Second Supervisor Discussion Prompt
+                              </label>
+                              <textarea
+                                rows={2}
+                                value={editForm.supervisorPrompt}
+                                onChange={(e) =>
+                                  setInlineEdits((prev) => ({
+                                    ...prev,
+                                    [briefing.id]: {
+                                      ...editForm,
+                                      supervisorPrompt: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                                Field Takeaway &amp; Optional Approval Rationale
+                              </label>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  value={editForm.fieldTakeaway}
+                                  onChange={(e) =>
+                                    setInlineEdits((prev) => ({
+                                      ...prev,
+                                      [briefing.id]: {
+                                        ...editForm,
+                                        fieldTakeaway: e.target.value,
+                                      },
+                                    }))
+                                  }
+                                  placeholder="Field directive..."
+                                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                                />
+                                <input
+                                  type="text"
+                                  value={editForm.rationale}
+                                  onChange={(e) =>
+                                    setInlineEdits((prev) => ({
+                                      ...prev,
+                                      [briefing.id]: { ...editForm, rationale: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="Supervisor rationale note..."
+                                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div>
+                              <h3 className="text-base font-bold text-white">{briefing.title}</h3>
+                              <p className="text-xs text-slate-300 mt-1">{briefing.summary}</p>
+                            </div>
 
-                        <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-1.5">
-                          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                            Preview Talking Points ({briefing.talkingPoints.length}) &amp; Citations
-                          </p>
-                          <ul className="space-y-1 text-xs text-slate-300 list-disc pl-4">
-                            {briefing.talkingPoints.slice(0, 2).map((pt, i) => (
-                              <li key={i}>{pt}</li>
-                            ))}
-                          </ul>
-                          <p className="text-[11px] text-amber-300/90 pt-1">
-                            Citations: {briefing.statutoryCitations.join(" · ")}
-                          </p>
-                        </div>
+                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-1.5">
+                              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                                Preview Talking Points ({briefing.talkingPoints.length}) &amp; Citations
+                              </p>
+                              <ul className="space-y-1 text-xs text-slate-300 list-disc pl-4">
+                                {briefing.talkingPoints.slice(0, 2).map((pt, i) => (
+                                  <li key={i}>{pt}</li>
+                                ))}
+                              </ul>
+                              <p className="text-[11px] text-amber-300/90 pt-1">
+                                Citations: {briefing.statutoryCitations.join(" · ")}
+                              </p>
+                            </div>
+                          </>
+                        )}
 
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                           <button
@@ -1301,11 +1509,21 @@ export default function RollCallWorkspace({
                             Inspect Full 5-Min Card &amp; Quiz →
                           </button>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!isEditing && (
+                              <button
+                                type="button"
+                                onClick={() => openInlineEditor(briefing)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/20 transition"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Edit Before Approve
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={reviewingId === briefing.id}
-                              onClick={() => handleReviewBriefing(briefing.id, "reject")}
+                              onClick={() => handleReviewBriefing(briefing.id, "reject", isEditing)}
                               className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-700 transition disabled:opacity-50"
                             >
                               Archive Draft
@@ -1313,11 +1531,11 @@ export default function RollCallWorkspace({
                             <button
                               type="button"
                               disabled={reviewingId === briefing.id}
-                              onClick={() => handleReviewBriefing(briefing.id, "approve")}
+                              onClick={() => handleReviewBriefing(briefing.id, "approve", isEditing)}
                               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 transition disabled:opacity-50"
                             >
                               <ShieldCheck className="h-4 w-4" />
-                              Approve for Roll Call
+                              {isEditing ? "Save Edits & Approve" : "Approve for Roll Call"}
                             </button>
                           </div>
                         </div>
@@ -1369,6 +1587,12 @@ export default function RollCallWorkspace({
                     </div>
                     <p className="text-xs font-semibold text-white">{receipt.targetLabel}</p>
                     <p className="text-xs text-slate-400 leading-relaxed">{receipt.summary}</p>
+                    {receipt.receiptHash && (
+                      <p className="font-mono text-[10px] text-slate-500">
+                        sha256:{receipt.receiptHash.slice(0, 16)}…
+                        {receipt.wasEdited ? " · Preference Pair (Edited)" : ""}
+                      </p>
+                    )}
                     <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
                       <span>Actor: {receipt.actor}</span>
                       <span>{formatTimestamp(receipt.timestamp)}</span>

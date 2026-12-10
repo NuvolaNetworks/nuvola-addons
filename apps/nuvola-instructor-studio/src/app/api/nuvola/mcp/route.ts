@@ -5,6 +5,10 @@ import {
   parkDraftInApprovalQueue,
 } from "../../../../lib/domain/store.ts";
 import {
+  extractCanonicalTenantKey,
+  type RuntimeContext,
+} from "../../../../lib/nuvola/runtime.ts";
+import {
   extractBearerToken,
   hasScopes,
   verifyNuvolaCallToken,
@@ -22,7 +26,7 @@ interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_TOOLS: McpToolDefinition[] = [
+export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_course_demand_radar",
     description:
@@ -118,7 +122,7 @@ function jsonRpcSuccess(id: unknown, result: unknown, status = 200): Response {
       id: id ?? null,
       result,
     },
-    { status }
+    { status, headers: { "Cache-Control": "no-store" } }
   );
 }
 
@@ -139,12 +143,26 @@ function jsonRpcError(
         ...(data !== undefined ? { data } : {}),
       },
     },
-    { status }
+    { status, headers: { "Cache-Control": "no-store" } }
   );
 }
 
+export async function GET(): Promise<Response> {
+  return Response.json({
+    protocol: "mcp-jsonrpc-2.0",
+    service: "nuvola-instructor-studio",
+    auth: "Authorization: Bearer <nuvola:plugin:call HS256 JWT>",
+    tools: MCP_TOOLS.map((t) => ({
+      name: t.name,
+      description: t.description,
+      required_scopes: t.requiredScopes,
+    })),
+  });
+}
+
 export async function POST(request: Request): Promise<Response> {
-  const bearer = extractBearerToken(request.headers.get("authorization"));
+  const rawAuthHeader = request.headers.get("authorization");
+  const bearer = extractBearerToken(rawAuthHeader);
   if (!bearer) {
     return jsonRpcError(
       null,
@@ -160,6 +178,19 @@ export async function POST(request: Request): Promise<Response> {
     return jsonRpcError(null, -32001, `Unauthorized: ${verified.error}`, verified.status, {
       code: verified.code,
     });
+  }
+
+  let tenantKey: string;
+  try {
+    tenantKey = extractCanonicalTenantKey(verified.claims as unknown as Record<string, unknown>);
+  } catch {
+    return jsonRpcError(
+      null,
+      -32001,
+      "Unauthorized: call token missing corporation_id / academy_id claim.",
+      401,
+      { code: "missing_tenant_claim" }
+    );
   }
 
   let body: { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: Record<string, unknown> };
@@ -180,6 +211,36 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const claims = verified.claims;
+  const partitionKey = `tenant:${tenantKey}`;
+
+  const runtimeCtx: RuntimeContext = {
+    mode: "authenticated",
+    authenticated: true,
+    partitionKey,
+    tenantKey,
+    academyId: tenantKey,
+    academyName:
+      typeof claims.academy_name === "string" && claims.academy_name.trim()
+        ? claims.academy_name
+        : `Nuvola Academy #${tenantKey}`,
+    agencyName:
+      typeof claims.agency_name === "string" && claims.agency_name.trim()
+        ? claims.agency_name
+        : `Nuvola Agency #${tenantKey}`,
+    instructorName:
+      typeof claims.user_name === "string" && claims.user_name.trim()
+        ? claims.user_name
+        : "Nuvola Instructor SME",
+    instructorEmail:
+      typeof claims.user_email === "string" && claims.user_email.trim()
+        ? claims.user_email
+        : "instructor@nuvolaacademy.com",
+    role: typeof claims.role === "string" && claims.role.trim() ? claims.role : "pool_instructor",
+    poolStatus: claims.pool_status === "pro_instructor" ? "pro_instructor" : "active_pool_sme",
+    scopes: [...(claims.scopes ?? [])],
+    forwardAuthHeader: rawAuthHeader ?? undefined,
+    forwardAmosIdentity: request.headers.get("x-amos-identity") ?? undefined,
+  };
 
   if (body.method === "initialize") {
     return jsonRpcSuccess(rpcId, {
@@ -189,10 +250,15 @@ export async function POST(request: Request): Promise<Response> {
         tools: {},
       },
       nuvolaContext: {
-        academyId: claims.academy_id,
+        mode: "authenticated",
+        academyId: tenantKey,
         grantedScopes: claims.scopes,
       },
     });
+  }
+
+  if (body.method === "notifications/initialized" || body.method === "ping") {
+    return jsonRpcSuccess(rpcId, { ok: true, mode: "authenticated" });
   }
 
   if (body.method === "tools/list") {
@@ -237,7 +303,7 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     if (tool.name === "get_course_demand_radar") {
-      const items = listDemandRadar({
+      const items = listDemandRadar(partitionKey, {
         subjectArea: typeof args.subjectArea === "string" ? args.subjectArea : undefined,
         urgency: typeof args.urgency === "string" ? args.urgency : undefined,
         minDemandScore:
@@ -246,7 +312,8 @@ export async function POST(request: Request): Promise<Response> {
       });
 
       const payload = {
-        academyId: claims.academy_id,
+        mode: "authenticated" as const,
+        academyId: tenantKey,
         count: items.length,
         poolRevenueSharePct: 15,
         gaps: items.map((gap) => ({
@@ -285,7 +352,7 @@ export async function POST(request: Request): Promise<Response> {
         );
       }
 
-      const draft = createDraftFromInput({
+      const draft = await createDraftFromInput(partitionKey, {
         demandId,
         title,
         tcoleSubjectArea:
@@ -294,18 +361,15 @@ export async function POST(request: Request): Promise<Response> {
         outlineNotes: typeof args.outlineNotes === "string" ? args.outlineNotes : undefined,
         targetAudience:
           typeof args.targetAudience === "string" ? args.targetAudience : undefined,
-        academyId: claims.academy_id,
-        instructorName:
-          typeof claims.user_name === "string" && claims.user_name.trim()
-            ? claims.user_name
-            : "Nuvola Instructor SME",
-        instructorEmail:
-          typeof claims.user_email === "string" && claims.user_email.trim()
-            ? claims.user_email
-            : "instructor@nuvolaacademy.com",
+        academyId: tenantKey,
+        instructorName: runtimeCtx.instructorName,
+        instructorEmail: runtimeCtx.instructorEmail,
+        runtime: runtimeCtx,
       });
 
       const payload = {
+        mode: "authenticated" as const,
+        academyId: tenantKey,
         draftId: draft.id,
         title: draft.title,
         tcoleSubjectArea: draft.tcoleSubjectArea,
@@ -318,6 +382,7 @@ export async function POST(request: Request): Promise<Response> {
         modules: draft.modules,
         examBankCount: draft.examBank.length,
         examBank: draft.examBank,
+        initialDraftDigest: draft.initialDraftDigest,
         governanceNotice:
           "Draft created in 'draft' status. Call queue_course_submission to park it for explicit instructor approval before Nuvola Academy review.",
       };
@@ -334,12 +399,12 @@ export async function POST(request: Request): Promise<Response> {
         return jsonRpcError(rpcId, -32602, "Invalid params: 'draftId' is required.", 400);
       }
 
-      const existing = getDraftById(draftId);
+      const existing = getDraftById(partitionKey, draftId);
       if (!existing) {
         return jsonRpcError(rpcId, -32004, `Course draft '${draftId}' not found.`, 404);
       }
 
-      const parked = parkDraftInApprovalQueue(draftId, {
+      const parked = parkDraftInApprovalQueue(partitionKey, draftId, {
         requestedBy:
           typeof claims.user_name === "string" && claims.user_name.trim()
             ? `${claims.user_name} (via Nuvola MCP)`
@@ -355,6 +420,8 @@ export async function POST(request: Request): Promise<Response> {
 
       const payload = {
         ok: true,
+        mode: "authenticated" as const,
+        academyId: tenantKey,
         draftId: parked.draft.id,
         title: parked.draft.title,
         status: parked.draft.status,

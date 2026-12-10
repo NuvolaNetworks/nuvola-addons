@@ -5,6 +5,10 @@ import {
   verifyNuvolaCallToken,
 } from "../../../../lib/nuvola/token.ts";
 import {
+  extractCanonicalTenantKey,
+  type RuntimeContext,
+} from "../../../../lib/nuvola/runtime.ts";
+import {
   VALID_TOPICS,
   generateRollCallBriefing,
   listBriefings,
@@ -27,7 +31,7 @@ interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_TOOLS: McpToolDefinition[] = [
+export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "list_roll_call_briefings",
     description:
@@ -202,20 +206,41 @@ export async function POST(request: Request) {
     return jsonRpcError(id, -32600, "Invalid Request: expected JSON-RPC 2.0 envelope with method", 400);
   }
 
-  const bearerToken = extractBearerToken(request.headers.get("authorization"));
+  const rawAuthHeader = request.headers.get("authorization");
+  const bearerToken = extractBearerToken(rawAuthHeader);
   if (!bearerToken) {
     return jsonRpcError(id, -32001, "Missing Authorization: Bearer <nuvola:plugin:call> token", 401);
   }
 
   let claims;
+  let tenantKey: string;
   try {
     claims = verifyNuvolaCallToken(bearerToken);
+    tenantKey = extractCanonicalTenantKey(claims as unknown as Record<string, unknown>);
   } catch (err) {
     if (err instanceof NuvolaAuthError) {
       return jsonRpcError(id, -32001, err.message, err.status, { code: err.code });
     }
     return jsonRpcError(id, -32001, "Unauthorized Nuvola call token", 401);
   }
+
+  const partitionKey = `tenant:${tenantKey}`;
+  const runtimeCtx: RuntimeContext = {
+    mode: "authenticated",
+    authenticated: true,
+    partitionKey,
+    tenantKey,
+    userId: String(claims.user_id),
+    userName: `Nuvola User #${claims.user_id}`,
+    userEmail: `user-${claims.user_id}@nuvolaacademy.com`,
+    corporationId: tenantKey,
+    corporationName: `Nuvola Agency #${tenantKey}`,
+    membership: claims.membership || "supervisor",
+    accessSource: "nuvola_mcp",
+    grantedScopes: [...claims.granted_scopes],
+    forwardAuthHeader: rawAuthHeader ?? undefined,
+    forwardAmosIdentity: request.headers.get("x-amos-identity") ?? undefined,
+  };
 
   const method = body.method;
 
@@ -229,11 +254,15 @@ export async function POST(request: Request) {
         name: "nuvola-roll-call",
         version: "1.0.0",
       },
+      nuvolaContext: {
+        tenantKey,
+        mode: "authenticated",
+      },
     });
   }
 
   if (method === "notifications/initialized" || method === "ping") {
-    return jsonRpcSuccess(id, { ok: true });
+    return jsonRpcSuccess(id, { ok: true, mode: "authenticated" });
   }
 
   if (method === "tools/list") {
@@ -271,7 +300,7 @@ export async function POST(request: Request) {
       });
     }
 
-    const actorLabel = `Nuvola User #${claims.user_id} (Corp #${claims.corporation_id})`;
+    const actorLabel = `Nuvola User #${claims.user_id} (Corp #${tenantKey})`;
 
     try {
       if (tool.name === "list_roll_call_briefings") {
@@ -279,15 +308,17 @@ export async function POST(request: Request) {
         const status = typeof args.status === "string" ? args.status : "all";
         const search = typeof args.search === "string" ? args.search : "";
 
-        const briefings = listBriefings({ topic, status, search });
-        const audit = logMcpToolAudit({
+        const briefings = listBriefings(partitionKey, { topic, status, search });
+        const audit = logMcpToolAudit(partitionKey, {
           toolName: tool.name,
           actor: actorLabel,
           pluginCallId: claims.plugin_call_id,
-          summary: `Listed ${briefings.length} roll-call briefing(s) (topic=${topic}, status=${status}).`,
+          summary: `Listed ${briefings.length} roll-call briefing(s) for tenant ${tenantKey} (topic=${topic}, status=${status}).`,
         });
 
         const payload = {
+          mode: "authenticated" as const,
+          corporation_id: tenantKey,
           count: briefings.length,
           topic_filter: topic,
           status_filter: status,
@@ -304,6 +335,7 @@ export async function POST(request: Request) {
             summary: b.summary,
             statutory_citations: b.statutoryCitations,
             approval_receipt_id: b.approvalReceiptId ?? null,
+            agency_id: b.agencyId,
           })),
         };
 
@@ -328,7 +360,7 @@ export async function POST(request: Request) {
           return jsonRpcError(id, -32602, "focus_area is required", 400);
         }
 
-        const { briefing, receipt } = generateRollCallBriefing({
+        const { briefing, receipt } = await generateRollCallBriefing(partitionKey, {
           topic: rawTopic as BriefingTopic,
           focusArea,
           title: typeof args.title === "string" ? args.title : undefined,
@@ -339,10 +371,13 @@ export async function POST(request: Request) {
             : undefined,
           createdBy: actorLabel,
           source: "mcp_generated",
-          agencyId: String(claims.corporation_id),
+          agencyId: tenantKey,
+          runtime: runtimeCtx,
         });
 
         const payload = {
+          mode: "authenticated" as const,
+          corporation_id: tenantKey,
           status: "pending_approval",
           governance_notice:
             "Briefing generated and parked in Supervisor Approval Queue. A Sergeant or Training Coordinator must approve before patrol squad distribution.",
@@ -376,7 +411,7 @@ export async function POST(request: Request) {
           );
         }
 
-        const result = recordShiftAttendance({
+        const result = recordShiftAttendance(partitionKey, {
           briefingId,
           badgeNumber,
           officerName,
@@ -384,10 +419,12 @@ export async function POST(request: Request) {
           squad,
           answers,
           recordedBy: actorLabel,
-          agencyId: String(claims.corporation_id),
+          agencyId: tenantKey,
         });
 
         const payload = {
+          mode: "authenticated" as const,
+          corporation_id: tenantKey,
           attendance_record: result.record,
           receipt: result.receipt,
           shift_summary: result.summary,
@@ -403,7 +440,8 @@ export async function POST(request: Request) {
       return jsonRpcError(id, -32601, `Unhandled tool: ${tool.name}`, 404);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Tool execution failed";
-      return jsonRpcError(id, -32603, message, 400);
+      const status = message.includes("not found") ? 404 : 400;
+      return jsonRpcError(id, -32603, message, status);
     }
   }
 

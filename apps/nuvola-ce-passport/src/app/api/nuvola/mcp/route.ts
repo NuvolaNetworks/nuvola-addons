@@ -1,10 +1,8 @@
+import { hasScopes, missingScopes } from "../../../../lib/nuvola/token.ts";
 import {
-  hasScopes,
-  missingScopes,
-  NuvolaTokenError,
-  parseBearerToken,
-  verifyNuvolaCallToken,
-} from "../../../../lib/nuvola/token.ts";
+  NuvolaRuntimeAuthError,
+  resolveNuvolaMcpContext,
+} from "../../../../lib/nuvola/runtime.ts";
 import { evaluateReciprocity } from "../../../../lib/reciprocity/engine.ts";
 import {
   APPROVAL_ROUTE_LABELS,
@@ -12,7 +10,8 @@ import {
   SUPPORTED_STATE_CODES,
 } from "../../../../lib/reciprocity/states.ts";
 import {
-  assembleAndQueuePacket,
+  assembleAndQueuePacketWithQwen,
+  DEMO_OFFICER_PROFILE,
   listCertificates,
   listPackets,
 } from "../../../../lib/reciprocity/store.ts";
@@ -32,7 +31,7 @@ interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_TOOLS: McpToolDefinition[] = [
+export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "check_state_reciprocity",
     description:
@@ -44,11 +43,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
         targetState: {
           type: "string",
           enum: SUPPORTED_STATE_CODES,
-          description: "2-letter US state POST target code (MO, OK, AR, LA, NM, CO, FL, GA, TN, AZ).",
+          description:
+            "2-letter US state POST target code (MO, OK, AR, LA, NM, CO, FL, GA, TN, AZ).",
         },
         memberId: {
           type: "string",
-          description: "Optional Nuvola member ID override.",
+          description: "Optional Nuvola member ID within the verified tenant.",
         },
       },
       required: ["targetState"],
@@ -105,7 +105,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
         },
         memberId: {
           type: "string",
-          description: "Optional Nuvola member ID filter.",
+          description: "Optional Nuvola member ID filter within the verified tenant.",
         },
       },
     },
@@ -154,36 +154,24 @@ export async function POST(request: Request): Promise<Response> {
 
   const reqId = rpc.id ?? null;
 
-  // Verify Nuvola HS256 call token on every MCP request
-  const bearer = parseBearerToken(request.headers.get("authorization"));
-  if (!bearer) {
-    return jsonRpcError(
-      reqId,
-      -32001,
-      "Unauthorized: missing Authorization: Bearer <nuvola_call_token> header.",
-      401,
-      { purposeRequired: "nuvola:plugin:call" }
-    );
-  }
-
-  let claims;
+  let mcpCtx;
   try {
-    claims = verifyNuvolaCallToken(bearer);
+    mcpCtx = resolveNuvolaMcpContext(request);
   } catch (err) {
-    const isTokenErr = err instanceof NuvolaTokenError;
-    const httpStatus = isTokenErr && err.code === "MISSING_SECRET" ? 500 : 401;
-    return jsonRpcError(
-      reqId,
-      -32001,
-      err instanceof Error ? err.message : "Invalid Nuvola call token.",
-      httpStatus,
-      { code: isTokenErr ? err.code : "INVALID_TOKEN" }
-    );
+    if (err instanceof NuvolaRuntimeAuthError) {
+      return jsonRpcError(reqId, -32001, err.message, err.status, {
+        code: err.code,
+        purposeRequired: "nuvola:plugin:call",
+      });
+    }
+    return jsonRpcError(reqId, -32001, "Invalid Nuvola call token.", 401);
   }
 
   if (rpc.jsonrpc && rpc.jsonrpc !== "2.0") {
     return jsonRpcError(reqId, -32600, "Invalid Request: jsonrpc must be '2.0'.", 400);
   }
+
+  const claims = mcpCtx.verified;
 
   switch (rpc.method) {
     case "initialize": {
@@ -197,9 +185,11 @@ export async function POST(request: Request): Promise<Response> {
           version: "1.0.0",
         },
         nuvolaContext: {
-          academySlug: claims.academySlug,
-          memberId: claims.memberId,
-          grantedScopes: claims.scopes,
+          mode: mcpCtx.mode,
+          tenantKey: mcpCtx.tenantKey,
+          academySlug: claims?.academySlug ?? "sandbox",
+          memberId: claims?.memberId ?? DEMO_OFFICER_PROFILE.memberId,
+          grantedScopes: mcpCtx.scopes,
         },
       });
     }
@@ -235,8 +225,8 @@ export async function POST(request: Request): Promise<Response> {
         return jsonRpcError(reqId, -32602, `Unknown MCP tool "${toolName}".`, 404);
       }
 
-      if (!hasScopes(claims.scopes, tool.requiredScopes)) {
-        const missing = missingScopes(claims.scopes, tool.requiredScopes);
+      if (!hasScopes(mcpCtx.scopes, tool.requiredScopes)) {
+        const missing = missingScopes(mcpCtx.scopes, tool.requiredScopes);
         return jsonRpcError(
           reqId,
           -32003,
@@ -245,7 +235,7 @@ export async function POST(request: Request): Promise<Response> {
           {
             tool: tool.name,
             requiredScopes: tool.requiredScopes,
-            grantedScopes: claims.scopes,
+            grantedScopes: mcpCtx.scopes,
             missingScopes: missing,
           }
         );
@@ -262,7 +252,7 @@ export async function POST(request: Request): Promise<Response> {
           );
         }
 
-        const certificates = listCertificates();
+        const certificates = listCertificates(mcpCtx.partitionKey);
         const analysis = evaluateReciprocity(certificates, rawState as TargetStateCode);
 
         const summaryText = [
@@ -277,7 +267,8 @@ export async function POST(request: Request): Promise<Response> {
         return jsonRpcSuccess(reqId, {
           content: [{ type: "text", text: summaryText }],
           structuredContent: {
-            memberId: String(args.memberId ?? claims.memberId),
+            tenantKey: mcpCtx.tenantKey,
+            memberId: String(args.memberId ?? claims?.memberId ?? DEMO_OFFICER_PROFILE.memberId),
             targetState: analysis.targetState.code,
             postAuthority: analysis.targetState.postAuthority,
             requiredHours: analysis.requiredHours,
@@ -328,19 +319,22 @@ export async function POST(request: Request): Promise<Response> {
             ? "$29 one-time filing packet"
             : "$9/mo member";
 
-        const result = assembleAndQueuePacket({
+        const result = await assembleAndQueuePacketWithQwen({
+          partitionKey: mcpCtx.partitionKey,
+          mode: mcpCtx.mode,
+          requestHeaders: new Headers(request.headers),
           targetState: rawState as TargetStateCode,
-          memberId: claims.memberId,
-          officerName: claims.memberName,
-          badgeNumber: claims.badgeNumber,
-          tcolePid: claims.tcolePid,
-          homeState: claims.homeState,
-          originatingAgency: claims.agencyName,
+          memberId: claims?.memberId,
+          officerName: claims?.memberName,
+          badgeNumber: claims?.badgeNumber,
+          tcolePid: claims?.tcolePid,
+          homeState: claims?.homeState,
+          originatingAgency: claims?.agencyName,
           targetAgency:
             typeof args.targetAgency === "string" ? args.targetAgency : undefined,
           approvalRoute,
           pricingTier,
-          actor: `Nuvola MCP (${claims.academySlug})`,
+          actor: `Nuvola MCP (${claims?.academySlug ?? mcpCtx.tenantKey})`,
         });
 
         const summaryText = `Assembled ${result.packet.targetState} POST reciprocity filing packet (${result.packet.id}) with ${result.packet.coverSheet.totalHoursClaimed}h claimed via ${result.packet.approvalRouteLabel}. Parked in Officer Approval Queue (${result.approval.id}) — requires explicit officer review & sign-off before submission to ${result.packet.submissionEmail}.`;
@@ -358,7 +352,7 @@ export async function POST(request: Request): Promise<Response> {
       }
 
       if (tool.name === "list_filing_packets") {
-        const packets = listPackets({
+        const packets = listPackets(mcpCtx.partitionKey, {
           targetState:
             typeof args.targetState === "string" ? args.targetState : undefined,
           status: typeof args.status === "string" ? args.status : undefined,
@@ -376,6 +370,7 @@ export async function POST(request: Request): Promise<Response> {
         return jsonRpcSuccess(reqId, {
           content: [{ type: "text", text: summaryLines.join("\n") }],
           structuredContent: {
+            tenantKey: mcpCtx.tenantKey,
             count: packets.length,
             packets: packets.map((p) => ({
               id: p.id,

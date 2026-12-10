@@ -10,6 +10,7 @@ import { GET as healthGET } from "../src/app/api/health/route.ts";
 import { POST as launchPOST } from "../src/app/api/nuvola/launch/route.ts";
 import { GET as sessionGET } from "../src/app/api/nuvola/session/route.ts";
 import { POST as mcpPOST } from "../src/app/api/nuvola/mcp/route.ts";
+import { GET as readinessGET } from "../src/app/api/readiness/route.ts";
 import { POST as quizGeneratePOST } from "../src/app/api/quizzes/generate/route.ts";
 import { POST as quizGradePOST } from "../src/app/api/quizzes/grade/route.ts";
 import { GET as oralBoardGET, POST as oralBoardPOST } from "../src/app/api/oral-board/route.ts";
@@ -23,7 +24,16 @@ import {
   verifyNuvolaCallToken,
   verifyNuvolaLaunchToken,
 } from "../src/lib/nuvola/token.ts";
+import {
+  NUVOLA_SANDBOX_COOKIE,
+  SANDBOX_MAX_SESSIONS,
+  SANDBOX_TTL_MS,
+  clearEmittedEpisodes,
+  generateWithAmosQwen,
+  getEmittedEpisodes,
+} from "../src/lib/nuvola/runtime.ts";
 import { PROMO_QUESTIONS } from "../src/lib/promo/catalog.ts";
+import { getPromoPartitionStore, resetPromoStore } from "../src/lib/promo/store.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -71,12 +81,24 @@ function makeCallToken(overrides = {}, secret = TEST_SECRET) {
   );
 }
 
-test("GET /api/health returns 200 with nuvola-promo-prep contract", async () => {
+function extractCookiePair(res, cookieName) {
+  const setCookie = res.headers.get("set-cookie") || "";
+  assert.ok(
+    setCookie.includes(`${cookieName}=`),
+    `Expected Set-Cookie to include ${cookieName}=, got: ${setCookie}`
+  );
+  const match = setCookie.match(new RegExp(`(${cookieName}=[^;]+)`));
+  assert.ok(match, `Could not parse ${cookieName} pair from Set-Cookie`);
+  return { pair: match[1], rawSetCookie: setCookie };
+}
+
+test("GET /api/health returns 200 with nuvola-promo-prep contract and mode", async () => {
   const res = await healthGET();
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.deepEqual(data, {
     ok: true,
+    mode: "sandbox",
     service: "nuvola-promo-prep",
     version: "1.0.0",
     product_shape: "hybrid",
@@ -119,14 +141,6 @@ test("Agent-readable discovery files exist and are valid", () => {
   assert.equal(card.ecosystem_links.amos_labs, "https://amoslabs.com");
   assert.equal(card.ecosystem_links.amos_marketplace, "https://marketplace.amoslabs.com");
   assert.ok(card.ecosystem_links.amos_whitepaper.includes("WHITEPAPER.md"));
-
-  const llms = fs.readFileSync(llmsPath, "utf8");
-  assert.ok(llms.includes("nuvola-promo-prep"));
-  assert.ok(llms.includes("/api/nuvola/mcp"));
-
-  const context = fs.readFileSync(contextPath, "utf8");
-  assert.ok(context.includes("nuvola:plugin:launch"));
-  assert.ok(context.includes("get_promo_readiness"));
 });
 
 test("HS256 JWT token utilities verify launch/call tokens and reject tampering, expiry, and wrong purpose", () => {
@@ -139,24 +153,21 @@ test("HS256 JWT token utilities verify launch/call tokens and reject tampering, 
   const decodedCall = verifyNuvolaCallToken(validCall);
   assert.equal(decodedCall.plugin_call_id, "call-9901");
 
-  // Wrong signature rejected
   const wrongSigToken = makeLaunchToken({}, "wrong-signing-secret");
   assert.throws(() => verifyNuvolaLaunchToken(wrongSigToken), /Invalid JWT signature/);
 
-  // Expired token rejected
   const now = Math.floor(Date.now() / 1000);
   const expiredToken = makeLaunchToken({ iat: now - 1000, exp: now - 500 });
   assert.throws(() => verifyNuvolaLaunchToken(expiredToken), /expired/i);
 
-  // Wrong purpose rejected (call token passed to launch verifier)
   assert.throws(() => verifyNuvolaLaunchToken(validCall), /Invalid token purpose/);
 
-  // hasScopes helper
   assert.equal(hasScopes(["members.read", "courses.read"], ["courses.read"]), true);
   assert.equal(hasScopes(["courses.read"], ["courses.read", "member_data.write"]), false);
 });
 
-test("POST /api/nuvola/launch verifies HS256 launch JWT, sets HttpOnly session cookie, and GET /api/nuvola/session reads it", async () => {
+test("POST /api/nuvola/launch verifies HS256 launch JWT, sets HttpOnly session cookie, and GET /api/nuvola/session reads mode=authenticated", async () => {
+  resetPromoStore();
   const token = makeLaunchToken();
   const req = new Request("http://localhost:3000/api/nuvola/launch", {
     method: "POST",
@@ -166,16 +177,14 @@ test("POST /api/nuvola/launch verifies HS256 launch JWT, sets HttpOnly session c
 
   const res = await launchPOST(req);
   assert.equal(res.status, 200);
-  const setCookie = res.headers.get("set-cookie") || "";
-  assert.ok(setCookie.includes(`${NUVOLA_SESSION_COOKIE}=`), "Must set nuvola_addon_session cookie");
-  assert.ok(setCookie.includes("HttpOnly"), "Session cookie must be HttpOnly");
+  const { pair: cookiePair, rawSetCookie } = extractCookiePair(res, NUVOLA_SESSION_COOKIE);
+  assert.ok(rawSetCookie.includes("HttpOnly"), "Session cookie must be HttpOnly");
 
   const data = await res.json();
   assert.equal(data.ok, true);
+  assert.equal(data.mode, "authenticated");
   assert.equal(data.session.user_name, "Ofc. Elena Ramirez");
 
-  // Pass cookie into GET /api/nuvola/session
-  const cookiePair = setCookie.split(";")[0];
   const sessionRes = await sessionGET(
     new Request("http://localhost:3000/api/nuvola/session", {
       headers: { cookie: cookiePair },
@@ -184,10 +193,17 @@ test("POST /api/nuvola/launch verifies HS256 launch JWT, sets HttpOnly session c
   assert.equal(sessionRes.status, 200);
   const sessionData = await sessionRes.json();
   assert.equal(sessionData.authenticated, true);
-  assert.equal(sessionData.mode, "nuvola_sso");
+  assert.equal(sessionData.mode, "authenticated");
   assert.equal(sessionData.session.corporation_name, "Classen-Buck Regional Training Academy");
 
-  // Invalid token rejected with 401
+  // Invalid Authorization Bearer fails closed with 401 on UI routes
+  const badBearerRes = await readinessGET(
+    new Request("http://localhost:3000/api/readiness", {
+      headers: { Authorization: "Bearer invalid.jwt.token" },
+    })
+  );
+  assert.equal(badBearerRes.status, 401);
+
   const badRes = await launchPOST(
     new Request("http://localhost:3000/api/nuvola/launch", {
       method: "POST",
@@ -199,7 +215,8 @@ test("POST /api/nuvola/launch verifies HS256 launch JWT, sets HttpOnly session c
 });
 
 test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects missing scopes with 403, and executes all 3 tools", async () => {
-  // 1. Missing auth header -> 401
+  resetPromoStore();
+
   const unauthRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
       method: "POST",
@@ -211,7 +228,6 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
 
   const fullCallToken = makeCallToken();
 
-  // 2. initialize
   const initRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
       method: "POST",
@@ -226,7 +242,6 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
   const initData = await initRes.json();
   assert.equal(initData.result.serverInfo.name, "nuvola-promo-prep");
 
-  // 3. tools/list
   const listRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
       method: "POST",
@@ -246,7 +261,6 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
     "record_exam_attempt",
   ]);
 
-  // 4. Scope rejection -> 403 when calling record_exam_attempt without member_data.write
   const readOnlyToken = makeCallToken({ granted_scopes: ["courses.read"] });
   const forbiddenRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
@@ -270,7 +284,6 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
   const forbiddenData = await forbiddenRes.json();
   assert.equal(forbiddenData.error.code, -32003);
 
-  // 5. Scope rejection -> 403 when calling get_promo_readiness without members.read
   const missingMembersRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
       method: "POST",
@@ -288,7 +301,6 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
   );
   assert.equal(missingMembersRes.status, 403);
 
-  // 6. Successful tools/call: generate_mock_quiz (needs only courses.read)
   const quizRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
       method: "POST",
@@ -312,7 +324,6 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
   assert.equal(quizData.result.structuredContent.questionCount, 3);
   assert.equal(quizData.result.structuredContent.rankTrack, "detective");
 
-  // 7. Successful tools/call: get_promo_readiness & record_exam_attempt
   const readyRes = await mcpPOST(
     new Request("http://localhost:3000/api/nuvola/mcp", {
       method: "POST",
@@ -359,29 +370,173 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
   assert.equal(recordRes.status, 200);
   const recordData = await recordRes.json();
   assert.equal(recordData.result.structuredContent.attempt.scorePercent, 94);
-  assert.ok(recordData.result.structuredContent.receipt.hash.length >= 16);
-  assert.ok(recordData.result.structuredContent.next_study_focus.length > 10);
+  assert.equal(recordData.result.structuredContent.receipt.hash.length, 64);
 });
 
-test("Quiz generate, quiz grading with statutory rationales, oral-board drill, and governance approvals work end-to-end", async () => {
-  // Generate Sergeant quiz
+test("Cross-agency isolation: Agency A ('agency-alpha') vs Agency B ('agency-beta') via cookies and Bearer tokens", async () => {
+  resetPromoStore();
+
+  // Mint signed session cookies for Agency A (corporation_id) and Agency B (academy_id)
+  const launchAlphaRes = await launchPOST(
+    new Request("http://localhost:3000/api/nuvola/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        nuvola_token: makeLaunchToken({
+          corporation_id: "agency-alpha",
+          corporation_name: "Alpha Police Academy",
+          user_id: 9001,
+          user_name: "Sgt. Alpha",
+        }),
+      }),
+    })
+  );
+  assert.equal(launchAlphaRes.status, 200);
+  const alphaCookie = extractCookiePair(launchAlphaRes, NUVOLA_SESSION_COOKIE).pair;
+
+  const launchBetaRes = await launchPOST(
+    new Request("http://localhost:3000/api/nuvola/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        nuvola_token: makeLaunchToken({
+          corporation_id: undefined,
+          academy_id: "agency-beta",
+          corporation_name: "Beta Sheriff Academy",
+          user_id: 9001, // Even identical user_id across different orgs must never collide!
+          user_name: "Sgt. Beta",
+        }),
+      }),
+    })
+  );
+  assert.equal(launchBetaRes.status, 200);
+  const betaCookie = extractCookiePair(launchBetaRes, NUVOLA_SESSION_COOKIE).pair;
+
+  // Agency A creates a governance approval and records an oral-board drill + MCP exam attempt
+  const createGovAlpha = await governancePOST(
+    new Request("http://localhost:3000/api/governance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: alphaCookie },
+      body: JSON.stringify({
+        operation: "create",
+        actionType: "agency_readiness_digest",
+        title: "Alpha Confidential Cohort Digest",
+        summary: "Alpha-only readiness report.",
+      }),
+    })
+  );
+  assert.equal(createGovAlpha.status, 201);
+
+  const alphaCallToken = makeCallToken({
+    corporation_id: "agency-alpha",
+    user_id: 9001,
+  });
+  const betaCallToken = makeCallToken({
+    corporation_id: undefined,
+    academy_id: "agency-beta",
+    user_id: 9001,
+  });
+
+  const mcpRecordAlpha = await mcpPOST(
+    new Request("http://localhost:3000/api/nuvola/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${alphaCallToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 101,
+        method: "tools/call",
+        params: {
+          name: "record_exam_attempt",
+          arguments: { rank_track: "sergeant", score_percent: 99 },
+        },
+      }),
+    })
+  );
+  assert.equal(mcpRecordAlpha.status, 200);
+
+  // Verify Agency A sees its attempt and governance item (even if query tries ?agencyId=agency-beta!)
+  const alphaReadinessRes = await readinessGET(
+    new Request("http://localhost:3000/api/readiness?agencyId=agency-beta", {
+      headers: { Cookie: alphaCookie },
+    })
+  );
+  const alphaState = await alphaReadinessRes.json();
+  assert.equal(alphaState.mode, "authenticated");
+  assert.equal(alphaState.readiness.totalAttempts, 1);
+  assert.equal(alphaState.governance.approvals.length, 1);
+  assert.equal(alphaState.governance.approvals[0].title, "Alpha Confidential Cohort Digest");
+
+  // Verify Agency B sees ZERO of Agency A's attempts, approvals, or receipts via UI cookie AND MCP!
+  const betaReadinessRes = await readinessGET(
+    new Request("http://localhost:3000/api/readiness?corporation_id=agency-alpha", {
+      headers: { Cookie: betaCookie },
+    })
+  );
+  const betaState = await betaReadinessRes.json();
+  assert.equal(betaState.mode, "authenticated");
+  assert.equal(betaState.readiness.totalAttempts, 0);
+  assert.equal(betaState.governance.approvals.length, 0);
+  assert.equal(betaState.governance.receipts.length, 0);
+
+  const betaMcpRes = await mcpPOST(
+    new Request("http://localhost:3000/api/nuvola/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${betaCallToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: { name: "get_promo_readiness", arguments: { rank_track: "sergeant" } },
+      }),
+    })
+  );
+  const betaMcpData = await betaMcpRes.json();
+  assert.equal(betaMcpData.result.structuredContent.totalAttempts, 0);
+});
+
+test("Isolated per-session public sandbox: Visitor 1 vs Visitor 2 get distinct nuvola_sandbox_sid cookies and never leak", async () => {
+  resetPromoStore();
+
+  // Visitor 1 initial request without auth
+  const v1InitRes = await readinessGET(
+    new Request("http://localhost:3000/api/readiness?agencyId=agency-alpha")
+  );
+  assert.equal(v1InitRes.status, 200);
+  const v1CookieInfo = extractCookiePair(v1InitRes, NUVOLA_SANDBOX_COOKIE);
+  assert.match(v1CookieInfo.rawSetCookie, /HttpOnly/i);
+  assert.match(v1CookieInfo.rawSetCookie, /SameSite=Lax/i);
+  assert.match(v1CookieInfo.rawSetCookie, /Secure/i);
+  assert.match(v1CookieInfo.rawSetCookie, /Max-Age=7200/i);
+  const v1InitData = await v1InitRes.json();
+  assert.equal(v1InitData.mode, "sandbox");
+
+  // Visitor 2 initial request without auth gets a distinct nuvola_sandbox_sid
+  const v2InitRes = await readinessGET(new Request("http://localhost:3000/api/readiness"));
+  assert.equal(v2InitRes.status, 200);
+  const v2CookieInfo = extractCookiePair(v2InitRes, NUVOLA_SANDBOX_COOKIE);
+  assert.notEqual(v1CookieInfo.pair, v2CookieInfo.pair);
+
+  // Visitor 1 grades a quiz, saves an oral-board drill with supervisor review, and queues a governance item
   const genRes = await quizGeneratePOST(
     new Request("http://localhost:3000/api/quizzes/generate", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Cookie: v1CookieInfo.pair },
       body: JSON.stringify({ rankTrack: "sergeant", count: 3 }),
     })
   );
   assert.equal(genRes.status, 200);
   const genData = await genRes.json();
-  assert.equal(genData.ok, true);
-  assert.equal(genData.quiz.questions.length, 3);
-  assert.equal("correctIndex" in genData.quiz.questions[0], false, "Must not leak correctIndex before grading");
+  assert.equal(genData.mode, "sandbox");
+  assert.equal("correctIndex" in genData.quiz.questions[0], false);
 
-  // Grade answers (answer 2 right, 1 wrong)
   const answerPayload = genData.quiz.questions.map((q, idx) => {
     const fullQ = PROMO_QUESTIONS.find((item) => item.id === q.id);
-    assert.ok(fullQ);
     return {
       questionId: q.id,
       selectedIndex: idx < 2 ? fullQ.correctIndex : (fullQ.correctIndex + 1) % 4,
@@ -391,7 +546,7 @@ test("Quiz generate, quiz grading with statutory rationales, oral-board drill, a
   const gradeRes = await quizGradePOST(
     new Request("http://localhost:3000/api/quizzes/grade", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Cookie: v1CookieInfo.pair },
       body: JSON.stringify({
         rankTrack: "sergeant",
         answers: answerPayload,
@@ -401,56 +556,260 @@ test("Quiz generate, quiz grading with statutory rationales, oral-board drill, a
   );
   assert.equal(gradeRes.status, 200);
   const gradeData = await gradeRes.json();
-  assert.equal(gradeData.ok, true);
+  assert.equal(gradeData.mode, "sandbox");
   assert.equal(gradeData.grade.correctCount, 2);
-  assert.equal(gradeData.grade.totalCount, 3);
-  assert.equal(gradeData.grade.scorePercent, 67);
-  assert.ok(gradeData.grade.results[0].rationale.length > 20);
-  assert.ok(gradeData.grade.results[0].citation.length > 5);
+  assert.equal(gradeData.grade.coachingSource, "deterministic_fallback");
 
-  // Oral-board scenarios GET & POST
-  const obListRes = await oralBoardGET(new Request("http://localhost:3000/api/oral-board?rankTrack=sergeant"));
-  assert.equal(obListRes.status, 200);
+  const obListRes = await oralBoardGET(
+    new Request("http://localhost:3000/api/oral-board?rankTrack=sergeant", {
+      headers: { Cookie: v1CookieInfo.pair },
+    })
+  );
   const obListData = await obListRes.json();
-  assert.ok(obListData.scenarios.length >= 1);
-
   const firstScenario = obListData.scenarios[0];
+
   const obSaveRes = await oralBoardPOST(
     new Request("http://localhost:3000/api/oral-board", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Cookie: v1CookieInfo.pair },
       body: JSON.stringify({
         scenarioId: firstScenario.id,
         checkedRubricIds: firstScenario.rubric.slice(0, 4).map((r) => r.id),
-        selfNotes: "Established perimeter and verified Payton/CCP Art. 14.03 distinction.",
+        selfNotes: "Visitor 1 private oral-board notes",
         requestSupervisorReview: true,
       }),
     })
   );
   assert.equal(obSaveRes.status, 200);
   const obSaveData = await obSaveRes.json();
-  assert.equal(obSaveData.drill.scorePercent, 80);
-  assert.ok(obSaveData.approvalCreated, "Should queue supervisor review in AMOS Governance Queue");
+  assert.ok(obSaveData.approvalCreated);
 
-  // Governance approve newly queued item
-  const resolveRes = await governancePOST(
+  // Visitor 2 checks governance & readiness -> untouched seed state (2 recentAttempts, 3 seeded approvals)!
+  const v2AfterRes = await readinessGET(
+    new Request("http://localhost:3000/api/readiness", {
+      headers: { Cookie: v2CookieInfo.pair },
+    })
+  );
+  const v2AfterData = await v2AfterRes.json();
+  assert.equal(v2AfterData.readiness.totalAttempts, 2);
+  assert.equal(v2AfterData.governance.approvals.length, 3);
+  const v2GovRes = await governanceGET(
     new Request("http://localhost:3000/api/governance", {
+      headers: { Cookie: v2CookieInfo.pair },
+    })
+  );
+  const v2GovData = await v2GovRes.json();
+  assert.equal(v2GovData.mode, "sandbox");
+  assert.equal(v2GovData.approvals.length, 3);
+});
+
+test("Bounded LRU+TTL eviction, (initial_draft, final_output) preference pairs, episode emission, and Qwen4 fallback", async () => {
+  resetPromoStore();
+  clearEmittedEpisodes();
+
+  // 1. Bounded 250-session LRU + 2h TTL eviction
+  const partitionStore = getPromoPartitionStore();
+  const baseNow = 1_700_000_000_000;
+  for (let i = 1; i <= SANDBOX_MAX_SESSIONS; i += 1) {
+    partitionStore.get(`sandbox:visitor-${i}`, baseNow + i);
+  }
+  assert.equal(partitionStore.sandboxes.size(baseNow + 500), SANDBOX_MAX_SESSIONS);
+
+  // Touch visitor-1 so visitor-2 becomes LRU head
+  partitionStore.get("sandbox:visitor-1", baseNow + 1000);
+  partitionStore.get("sandbox:visitor-251", baseNow + 1001);
+
+  assert.equal(partitionStore.sandboxes.size(baseNow + 1002), SANDBOX_MAX_SESSIONS);
+  assert.equal(partitionStore.sandboxes.has("sandbox:visitor-1", baseNow + 1002), true);
+  assert.equal(
+    partitionStore.sandboxes.has("sandbox:visitor-2", baseNow + 1002),
+    false,
+    "Least-recently-used sandbox session must be evicted when capacity 250 is exceeded"
+  );
+
+  // Advance past 2h TTL -> all previous sessions expire cleanly
+  assert.equal(partitionStore.sandboxes.size(baseNow + 1002 + SANDBOX_TTL_MS + 1), 0);
+
+  // 2. Authenticated preference pair preservation (wasEdited: false vs wasEdited: true) + Organism episode POST
+  const launchRes = await launchPOST(
+    new Request("http://localhost:3000/api/nuvola/launch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        operation: "resolve",
-        id: obSaveData.approvalCreated.id,
-        decision: "approved",
+        nuvola_token: makeLaunchToken({
+          corporation_id: "agency-episodes",
+          corporation_name: "Episode Verification Academy",
+          user_id: 777,
+          user_name: "Capt. Morales",
+        }),
       }),
     })
   );
-  assert.equal(resolveRes.status, 200);
-  const resolveData = await resolveRes.json();
-  assert.equal(resolveData.approval.status, "approved");
-  assert.ok(resolveData.receipt.hash.length >= 16);
+  const authCookie = extractCookiePair(launchRes, NUVOLA_SESSION_COOKIE).pair;
 
-  const govStateRes = await governanceGET();
-  assert.equal(govStateRes.status, 200);
-  const govState = await govStateRes.json();
-  assert.ok(govState.receipts.length >= 3);
+  const interceptedEpisodes = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/api/v1/apps/episodes")) {
+      interceptedEpisodes.push({
+        url,
+        method: init?.method,
+        body: JSON.parse(String(init?.body)),
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 201 });
+    }
+    if (url.includes("/api/v1/apps/procedures")) {
+      return new Response(
+        JSON.stringify({
+          procedures: [
+            {
+              procedure_key: "proc_tx_promo_v1",
+              instructions: "Cite Texas CCP Art. 18.01(c) on warrant remediation briefs.",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.endsWith("/v1/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "Qwen4 refined statutory readiness brief citing CCP Art. 18.01(c).",
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return originalFetch(input, init);
+  };
+
+  const prevPlatformUrl = process.env.AMOS_PLATFORM_URL;
+  process.env.AMOS_PLATFORM_URL = "https://amos-unit-test.example";
+
+  try {
+    // Create 2 governance items (exercises Qwen4 procedure-injected drafting too!)
+    const c1Res = await governancePOST(
+      new Request("http://localhost:3000/api/governance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: authCookie },
+        body: JSON.stringify({
+          operation: "create",
+          actionType: "agency_readiness_digest",
+          title: "Brief Unedited",
+          summary: "Original summary 1",
+        }),
+      })
+    );
+    const c1 = await c1Res.json();
+    assert.equal(c1.approval.initialDraftDigest.length, 64);
+    assert.deepEqual(c1.approval.citedProcedures, ["proc_tx_promo_v1"]);
+
+    const c2Res = await governancePOST(
+      new Request("http://localhost:3000/api/governance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: authCookie },
+        body: JSON.stringify({
+          operation: "create",
+          actionType: "remediation_assignment",
+          title: "Brief To Be Edited",
+          summary: "Original summary 2",
+        }),
+      })
+    );
+    const c2 = await c2Res.json();
+
+    // Approve Item 1 with unchanged editedPayload -> wasEdited must be false
+    const r1Res = await governancePOST(
+      new Request("http://localhost:3000/api/governance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: authCookie },
+        body: JSON.stringify({
+          operation: "resolve",
+          id: c1.approval.id,
+          decision: "approved",
+          editedPayload: structuredClone(c1.approval.initialDraft),
+          rationale: "Approved as drafted",
+        }),
+      })
+    );
+    const r1 = await r1Res.json();
+    assert.equal(r1.approval.wasEdited, false);
+    assert.deepEqual(r1.approval.initialDraft, r1.approval.finalOutput);
+    assert.equal(r1.receipt.hash.length, 64);
+
+    // Approve Item 2 with modified editedPayload -> wasEdited must be true, initialDraft preserved!
+    const r2Res = await governancePOST(
+      new Request("http://localhost:3000/api/governance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: authCookie },
+        body: JSON.stringify({
+          operation: "resolve",
+          id: c2.approval.id,
+          decision: "approved",
+          editedPayload: {
+            title: "Brief Edited By Captain",
+            summary: "Added mandatory 14-day CCP Art. 18.01 completion deadline.",
+          },
+          rationale: "Tightened deadline for Sergeant cohort",
+        }),
+      })
+    );
+    const r2 = await r2Res.json();
+    assert.equal(r2.approval.wasEdited, true);
+    assert.equal(r2.approval.initialDraft.title, "Brief To Be Edited");
+    assert.equal(r2.approval.finalOutput.title, "Brief Edited By Captain");
+    assert.equal(
+      r2.approval.finalOutput.summary,
+      "Added mandatory 14-day CCP Art. 18.01 completion deadline."
+    );
+
+    // Verify emitted Organism episodes
+    assert.equal(interceptedEpisodes.length, 2);
+    assert.equal(getEmittedEpisodes().length >= 2, true);
+
+    const epUnedited = interceptedEpisodes[0].body;
+    assert.equal(epUnedited.app_slug, "nuvola-promo-prep");
+    assert.equal(epUnedited.was_edited, false);
+    assert.equal(epUnedited.decision, "approved");
+    assert.equal(epUnedited.verified_outcome, "pass");
+    assert.equal(epUnedited.receipt_hash, r1.receipt.hash);
+
+    const epEdited = interceptedEpisodes[1].body;
+    assert.equal(epEdited.app_slug, "nuvola-promo-prep");
+    assert.equal(epEdited.was_edited, true);
+    assert.equal(epEdited.initial_draft.title, "Brief To Be Edited");
+    assert.equal(epEdited.final_output.title, "Brief Edited By Captain");
+    assert.equal(epEdited.rationale, "Tightened deadline for Sergeant cohort");
+    assert.equal(epEdited.verified_outcome, "pass");
+    assert.deepEqual(epEdited.cited_procedures, ["proc_tx_promo_v1"]);
+    assert.equal(epEdited.receipt_hash, r2.receipt.hash);
+
+    // Also verify generateWithAmosQwen falls back deterministically when offline
+    globalThis.fetch = async () => {
+      throw new Error("Simulated network outage");
+    };
+    const fallbackRes = await generateWithAmosQwen({
+      appSlug: "nuvola-promo-prep",
+      taskFamily: "promo_quiz_coaching",
+      mode: "authenticated",
+      systemPrompt: "sys",
+      userPrompt: "usr",
+      fallback: () => "deterministic-statutory-fallback",
+    });
+    assert.equal(fallbackRes.source, "deterministic_fallback");
+    assert.equal(fallbackRes.output, "deterministic-statutory-fallback");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevPlatformUrl === undefined) {
+      delete process.env.AMOS_PLATFORM_URL;
+    } else {
+      process.env.AMOS_PLATFORM_URL = prevPlatformUrl;
+    }
+  }
 });

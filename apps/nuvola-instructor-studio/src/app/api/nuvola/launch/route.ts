@@ -99,6 +99,7 @@ export async function POST(request: Request): Promise<Response> {
   return Response.json(
     {
       ok: true,
+      mode: "authenticated",
       redirectTo: nextPath,
       session: {
         academyId: claims.academy_id,
