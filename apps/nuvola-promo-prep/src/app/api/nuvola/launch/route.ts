@@ -2,6 +2,7 @@ import {
   NUVOLA_SESSION_COOKIE,
   NuvolaAuthError,
   buildOfficerKey,
+  extractTenantIdClaim,
   signNuvolaSessionToken,
   verifyNuvolaLaunchToken,
 } from "../../../../lib/nuvola/token.ts";
@@ -50,9 +51,11 @@ export async function POST(request: Request): Promise<Response> {
 
     const launchClaims = verifyNuvolaLaunchToken(rawToken);
     const sessionToken = signNuvolaSessionToken(launchClaims);
+    const tenantKey = extractTenantIdClaim(launchClaims);
+    const partitionKey = `tenant:${tenantKey}`;
 
-    const officerKey = buildOfficerKey(launchClaims.corporation_id, launchClaims.user_id);
-    ensureOfficerProfile(officerKey, {
+    const officerKey = buildOfficerKey(tenantKey, launchClaims.user_id);
+    ensureOfficerProfile(partitionKey, officerKey, {
       officerName: launchClaims.user_name,
       academyName: launchClaims.corporation_name,
     });
@@ -66,9 +69,11 @@ export async function POST(request: Request): Promise<Response> {
     return new Response(
       JSON.stringify({
         ok: true,
+        mode: "authenticated",
         redirectTo: "/",
         session: {
           officerKey,
+          tenantKey,
           user_id: launchClaims.user_id,
           user_name: launchClaims.user_name,
           user_email: launchClaims.user_email,
@@ -102,5 +107,5 @@ export async function DELETE(): Promise<Response> {
     "Set-Cookie": `${NUVOLA_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
     "Cache-Control": "no-store",
   });
-  return new Response(JSON.stringify({ ok: true, mode: "demo" }), { status: 200, headers });
+  return new Response(JSON.stringify({ ok: true, mode: "sandbox" }), { status: 200, headers });
 }

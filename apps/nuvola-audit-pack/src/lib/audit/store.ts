@@ -1,4 +1,10 @@
-import { createHash } from "node:crypto";
+import {
+  PartitionedAddonStore,
+  generateWithAmosQwen,
+  resolvePreferencePair,
+  sha256Canonical,
+  type NuvolaRuntimeMode,
+} from "../nuvola/runtime.ts";
 
 export type MandatedCourseKey =
   | "cultural_diversity"
@@ -34,6 +40,7 @@ export interface OfficerCourseRecord {
 
 export interface OfficerRecord {
   id: string;
+  seedId?: string;
   pid: string;
   badgeNumber: string;
   name: string;
@@ -60,6 +67,18 @@ export interface ComputedOfficer extends OfficerRecord {
   status: ComplianceStatus;
 }
 
+export interface NudgeDraftPayload {
+  subject: string;
+  body: string;
+  officerId: string;
+  officerPid: string;
+  officerEmail: string;
+  urgency: "critical" | "elevated" | "routine";
+  missingHours: number;
+  missingCourses: string[];
+  [key: string]: unknown;
+}
+
 export interface OfficerNudge {
   id: string;
   agencyId: string;
@@ -76,14 +95,24 @@ export interface OfficerNudge {
   status: NudgeStatus;
   autoSent: false;
   source: "ui" | "mcp";
+  draftSource?: "amos_qwen4" | "deterministic_fallback";
   draftedBy: string;
   draftedAt: string;
+  initialDraft: NudgeDraftPayload;
+  initialDraftDigest: string;
+  finalApproved?: NudgeDraftPayload;
+  finalOutput?: NudgeDraftPayload;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
+  citedProcedures: string[];
+  rationale?: string;
   approvedBy?: string;
   approvedAt?: string;
   rejectedBy?: string;
   rejectedAt?: string;
   rejectionReason?: string;
   deliveryReference?: string;
+  receiptSha256?: string;
 }
 
 export interface AuditReceipt {
@@ -101,6 +130,7 @@ export interface AuditReceipt {
   targetId: string;
   timestamp: string;
   sha256: string;
+  wasEdited?: boolean;
 }
 
 export interface AgencyProfile {
@@ -266,6 +296,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
   const parmerOfficers: OfficerRecord[] = [
     {
       id: "off-parmer-01",
+      seedId: "off-parmer-01",
       pid: "418290",
       badgeNumber: "SO-101",
       name: "Eric Geske",
@@ -287,6 +318,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-02",
+      seedId: "off-parmer-02",
       pid: "527104",
       badgeNumber: "SO-104",
       name: "Marisol Delgado",
@@ -308,6 +340,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-03",
+      seedId: "off-parmer-03",
       pid: "603418",
       badgeNumber: "SO-112",
       name: "Caleb Henderson",
@@ -329,6 +362,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-04",
+      seedId: "off-parmer-04",
       pid: "712985",
       badgeNumber: "SO-118",
       name: "Derrick Morales",
@@ -350,6 +384,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-05",
+      seedId: "off-parmer-05",
       pid: "789412",
       badgeNumber: "SO-121",
       name: "Tanner Holloway",
@@ -371,6 +406,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-06",
+      seedId: "off-parmer-06",
       pid: "645320",
       badgeNumber: "SO-107",
       name: "Hannah Whitaker",
@@ -392,6 +428,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-07",
+      seedId: "off-parmer-07",
       pid: "734891",
       badgeNumber: "SO-115",
       name: "Javier Trevino",
@@ -413,6 +450,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-08",
+      seedId: "off-parmer-08",
       pid: "801246",
       badgeNumber: "SO-126",
       name: "Kendra Pruitt",
@@ -434,6 +472,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-09",
+      seedId: "off-parmer-09",
       pid: "590118",
       badgeNumber: "SO-109",
       name: "Raymond Castillo",
@@ -455,6 +494,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-10",
+      seedId: "off-parmer-10",
       pid: "684509",
       badgeNumber: "SO-114",
       name: "Shelby McAllister",
@@ -476,6 +516,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-11",
+      seedId: "off-parmer-11",
       pid: "512047",
       badgeNumber: "SO-103",
       name: "Garrett Boone",
@@ -497,6 +538,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
     },
     {
       id: "off-parmer-12",
+      seedId: "off-parmer-12",
       pid: "761394",
       badgeNumber: "SO-122",
       name: "Nolan Ramirez",
@@ -521,6 +563,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
   const electraOfficers: OfficerRecord[] = parmerOfficers.slice(0, 10).map((off, idx) => ({
     ...off,
     id: `off-electra-${String(idx + 1).padStart(2, "0")}`,
+    seedId: off.id,
     pid: String(Number(off.pid) + 11400),
     badgeNumber: `EPD-${201 + idx}`,
     email: off.email.replace("@parmercountyso.gov", "@electrapd.gov"),
@@ -530,6 +573,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
   const hollywoodParkOfficers: OfficerRecord[] = parmerOfficers.slice(0, 10).map((off, idx) => ({
     ...off,
     id: `off-hppd-${String(idx + 1).padStart(2, "0")}`,
+    seedId: off.id,
     pid: String(Number(off.pid) + 22800),
     badgeNumber: `HP-${301 + idx}`,
     email: off.email.replace("@parmercountyso.gov", "@hollywoodparkpd.gov"),
@@ -539,6 +583,7 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
   const archerOfficers: OfficerRecord[] = parmerOfficers.slice(0, 10).map((off, idx) => ({
     ...off,
     id: `off-archer-${String(idx + 1).padStart(2, "0")}`,
+    seedId: off.id,
     pid: String(Number(off.pid) + 33900),
     badgeNumber: `ACSO-${401 + idx}`,
     email: off.email.replace("@parmercountyso.gov", "@archercountyso.gov"),
@@ -597,13 +642,31 @@ function createSeedAgencies(): Record<string, AgencyProfile> {
   };
 }
 
-function sha256Hex(payload: string): string {
-  return createHash("sha256").update(payload).digest("hex");
+function buildSeedNudgeWithDraft(
+  base: Omit<OfficerNudge, "initialDraft" | "initialDraftDigest" | "citedProcedures">
+): OfficerNudge {
+  const initialDraft: NudgeDraftPayload = {
+    subject: base.subject,
+    body: base.body,
+    officerId: base.officerId,
+    officerPid: base.officerPid,
+    officerEmail: base.officerEmail,
+    urgency: base.urgency,
+    missingHours: base.missingHours,
+    missingCourses: [...base.missingCourses],
+  };
+  const initialDraftDigest = sha256Canonical(initialDraft);
+  return {
+    ...base,
+    initialDraft: structuredClone(initialDraft),
+    initialDraftDigest,
+    citedProcedures: [],
+  };
 }
 
 function createSeedNudges(): OfficerNudge[] {
   return [
-    {
+    buildSeedNudgeWithDraft({
       id: "ndg-seed-001",
       agencyId: DEFAULT_AGENCY_ID,
       officerId: "off-parmer-05",
@@ -611,7 +674,8 @@ function createSeedNudges(): OfficerNudge[] {
       officerName: "Tanner Holloway",
       officerRank: "Deputy",
       officerEmail: "t.holloway@parmercountyso.gov",
-      subject: "[Action Required] TCOLE 2025–2027 Cycle Deficit — 26 hrs & 3 Mandated Courses Remaining",
+      subject:
+        "[Action Required] TCOLE 2025–2027 Cycle Deficit — 26 hrs & 3 Mandated Courses Remaining",
       body: [
         "Deputy Tanner Holloway (PID #789412),",
         "",
@@ -637,10 +701,11 @@ function createSeedNudges(): OfficerNudge[] {
       status: "pending_approval",
       autoSent: false,
       source: "mcp",
+      draftSource: "deterministic_fallback",
       draftedBy: "AMOS Audit Assistant (MCP)",
       draftedAt: "2026-12-08T15:40:00.000Z",
-    },
-    {
+    }),
+    buildSeedNudgeWithDraft({
       id: "ndg-seed-002",
       agencyId: DEFAULT_AGENCY_ID,
       officerId: "off-parmer-08",
@@ -674,9 +739,10 @@ function createSeedNudges(): OfficerNudge[] {
       status: "pending_approval",
       autoSent: false,
       source: "ui",
+      draftSource: "deterministic_fallback",
       draftedBy: "Lt. Hannah Whitaker",
       draftedAt: "2026-12-09T09:15:00.000Z",
-    },
+    }),
   ];
 }
 
@@ -688,7 +754,8 @@ function createSeedReceipts(): AuditReceipt[] {
       action: "nudge_drafted",
       actor: "Lt. Hannah Whitaker",
       source: "ui",
-      summary: "Queued compliance nudge for Deputy Kendra Pruitt (PID #801246) — awaiting coordinator approval.",
+      summary:
+        "Queued compliance nudge for Deputy Kendra Pruitt (PID #801246) — awaiting coordinator approval.",
       targetId: "ndg-seed-002",
       timestamp: "2026-12-09T09:15:00.000Z",
     },
@@ -698,7 +765,8 @@ function createSeedReceipts(): AuditReceipt[] {
       action: "binder_generated",
       actor: "Lt. Hannah Whitaker",
       source: "ui",
-      summary: "Compiled Q4 TCOLE Inspection Readiness Binder for Parmer County Sheriff's Office (12 officers audited).",
+      summary:
+        "Compiled Q4 TCOLE Inspection Readiness Binder for Parmer County Sheriff's Office (12 officers audited).",
       targetId: "BND-2026-1201-PARMER",
       timestamp: "2026-12-01T16:22:00.000Z",
     },
@@ -708,7 +776,8 @@ function createSeedReceipts(): AuditReceipt[] {
       action: "nudge_approved_sent",
       actor: "Sheriff Randy Geries",
       source: "ui",
-      summary: "Approved & dispatched TCOLE #3188 reminder to Cpl. Raymond Castillo (PID #590118) — course subsequently completed.",
+      summary:
+        "Approved & dispatched TCOLE #3188 reminder to Cpl. Raymond Castillo (PID #590118) — course subsequently completed.",
       targetId: "ndg-seed-000",
       timestamp: "2026-11-24T14:05:00.000Z",
     },
@@ -716,39 +785,100 @@ function createSeedReceipts(): AuditReceipt[] {
 
   return entries.map((entry) => ({
     ...entry,
-    sha256: sha256Hex(JSON.stringify(entry)),
+    sha256: sha256Canonical(entry),
   }));
 }
 
-interface AuditStoreState {
-  agencies: Record<string, AgencyProfile>;
+export interface AuditPartitionState {
+  agency: AgencyProfile | null;
   nudges: OfficerNudge[];
   receipts: AuditReceipt[];
   seq: number;
 }
 
-const GLOBAL_STORE_KEY = "__NUVOLA_AUDIT_PACK_STORE_V1__";
+function hashNumber(input: string): number {
+  let hash = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash = (hash * 31 + input.charCodeAt(i)) | 0;
+  }
+  return hash;
+}
 
-function initStoreState(): AuditStoreState {
+function createAgencyTemplate(agencyId?: string, agencyName?: string): AgencyProfile {
+  const templates = createSeedAgencies();
+  const normalizedId = (agencyId ?? "").trim() || DEFAULT_AGENCY_ID;
+  if (templates[normalizedId]) {
+    const found = structuredClone(templates[normalizedId]);
+    if (agencyName && agencyName.trim()) {
+      found.name = agencyName.trim();
+    }
+    return found;
+  }
+
+  const base = templates[DEFAULT_AGENCY_ID];
+  const displayName =
+    (agencyName ?? "").trim() || normalizedId.replace(/-/g, " ").toUpperCase();
+  const prefix =
+    normalizedId
+      .split(/[^a-zA-Z0-9]+/)
+      .filter(Boolean)
+      .map((p) => p[0]?.toUpperCase() ?? "")
+      .join("")
+      .slice(0, 4) || "AGY";
+
   return {
-    agencies: createSeedAgencies(),
-    nudges: createSeedNudges(),
-    receipts: createSeedReceipts(),
-    seq: 1004,
+    id: normalizedId,
+    name: displayName,
+    tcoleAgencyNumber: `TX-${Math.abs((hashNumber(normalizedId) % 899999) + 100000)}`,
+    cityState: "Texas (Nuvola Academy Connected)",
+    chiefOrSheriff: "Chief / Sheriff of Record",
+    trainingCoordinator: "Agency Training Coordinator",
+    cycleLabel: base.cycleLabel,
+    cycleStart: base.cycleStart,
+    cycleEnd: base.cycleEnd,
+    officers: base.officers.map((off, idx) => ({
+      ...off,
+      id: `off-${normalizedId}-${String(idx + 1).padStart(2, "0")}`,
+      seedId: off.id,
+      badgeNumber: `${prefix}-${101 + idx}`,
+      mandatedCourses: structuredClone(off.mandatedCourses),
+    })),
   };
 }
 
-function getStore(): AuditStoreState {
+function initPartitionState(partitionKey: string): AuditPartitionState {
+  if (partitionKey.startsWith("sandbox:")) {
+    return {
+      agency: createAgencyTemplate(DEFAULT_AGENCY_ID),
+      nudges: createSeedNudges(),
+      receipts: createSeedReceipts(),
+      seq: 1004,
+    };
+  }
+  return {
+    agency: null,
+    nudges: [],
+    receipts: [],
+    seq: 1001,
+  };
+}
+
+const GLOBAL_STORE_KEY = "__NUVOLA_AUDIT_PACK_PARTITIONED_STORE_V3__";
+
+export function getAuditPartitionStore(): PartitionedAddonStore<AuditPartitionState> {
   const g = globalThis as Record<string, unknown>;
   if (!g[GLOBAL_STORE_KEY]) {
-    g[GLOBAL_STORE_KEY] = initStoreState();
+    g[GLOBAL_STORE_KEY] = new PartitionedAddonStore<AuditPartitionState>(initPartitionState);
   }
-  return g[GLOBAL_STORE_KEY] as AuditStoreState;
+  return g[GLOBAL_STORE_KEY] as PartitionedAddonStore<AuditPartitionState>;
 }
 
 export function resetAuditStore(): void {
-  const g = globalThis as Record<string, unknown>;
-  g[GLOBAL_STORE_KEY] = initStoreState();
+  getAuditPartitionStore().reset();
+}
+
+function getPartitionState(partitionKey: string, nowMs?: number): AuditPartitionState {
+  return getAuditPartitionStore().get(partitionKey, nowMs);
 }
 
 export function computeOfficer(officer: OfficerRecord): ComputedOfficer {
@@ -785,89 +915,40 @@ export function computeOfficer(officer: OfficerRecord): ComputedOfficer {
 }
 
 export function ensureAgencyProfile(
+  partitionKey: string,
   agencyId?: string,
   agencyName?: string
 ): AgencyProfile {
-  const store = getStore();
-  const normalizedId = (agencyId ?? "").trim() || DEFAULT_AGENCY_ID;
-
-  if (store.agencies[normalizedId]) {
-    return store.agencies[normalizedId];
+  const state = getPartitionState(partitionKey);
+  if (!state.agency) {
+    const resolvedId =
+      (agencyId ?? "").trim() ||
+      (partitionKey.startsWith("tenant:") ? partitionKey.slice("tenant:".length) : DEFAULT_AGENCY_ID);
+    state.agency = createAgencyTemplate(resolvedId, agencyName);
+    if (resolvedId === DEFAULT_AGENCY_ID && state.nudges.length === 0) {
+      state.nudges = createSeedNudges();
+      state.receipts = createSeedReceipts();
+      state.seq = 1004;
+    }
   }
-
-  // Dynamically clone baseline roster for authenticated Nuvola agencies not in demo seeds
-  const base = store.agencies[DEFAULT_AGENCY_ID];
-  const displayName = (agencyName ?? "").trim() || normalizedId.replace(/-/g, " ").toUpperCase();
-  const prefix = normalizedId
-    .split(/[^a-zA-Z0-9]+/)
-    .filter(Boolean)
-    .map((p) => p[0]?.toUpperCase() ?? "")
-    .join("")
-    .slice(0, 4) || "AGY";
-
-  const cloned: AgencyProfile = {
-    id: normalizedId,
-    name: displayName,
-    tcoleAgencyNumber: `TX-${Math.abs(hashNumber(normalizedId) % 899999 + 100000)}`,
-    cityState: "Texas (Nuvola Academy Connected)",
-    chiefOrSheriff: "Chief / Sheriff of Record",
-    trainingCoordinator: "Agency Training Coordinator",
-    cycleLabel: base.cycleLabel,
-    cycleStart: base.cycleStart,
-    cycleEnd: base.cycleEnd,
-    officers: base.officers.map((off, idx) => ({
-      ...off,
-      id: `off-${normalizedId}-${String(idx + 1).padStart(2, "0")}`,
-      badgeNumber: `${prefix}-${101 + idx}`,
-      mandatedCourses: structuredClone(off.mandatedCourses),
-    })),
-  };
-
-  store.agencies[normalizedId] = cloned;
-  return cloned;
+  return state.agency;
 }
 
-function hashNumber(input: string): number {
-  let hash = 0;
-  for (let i = 0; i < input.length; i += 1) {
-    hash = (hash * 31 + input.charCodeAt(i)) | 0;
-  }
-  return hash;
-}
-
-export function listSeedAgencies(): Array<{
-  id: string;
-  name: string;
-  tcoleAgencyNumber: string;
-  cityState: string;
-}> {
-  const store = getStore();
-  return Object.values(store.agencies).map((a) => ({
-    id: a.id,
-    name: a.name,
-    tcoleAgencyNumber: a.tcoleAgencyNumber,
-    cityState: a.cityState,
-  }));
-}
-
-export function getAgencyComplianceSummary(
-  agencyId?: string,
-  agencyName?: string
+function buildSummaryFromPartition(
+  agency: AgencyProfile,
+  nudges: OfficerNudge[]
 ): AgencyComplianceSummary {
-  const store = getStore();
-  const agency = ensureAgencyProfile(agencyId, agencyName);
   const officers = agency.officers.map(computeOfficer);
-
   const totalOfficers = officers.length;
   const compliantCount = officers.filter((o) => o.status === "compliant").length;
   const atRiskCount = officers.filter((o) => o.status === "at_risk").length;
   const nonCompliantCount = officers.filter((o) => o.status === "non_compliant").length;
-  const compliancePct = totalOfficers > 0 ? Math.round((compliantCount / totalOfficers) * 100) : 100;
+  const compliancePct =
+    totalOfficers > 0 ? Math.round((compliantCount / totalOfficers) * 100) : 100;
   const totalMissingHours = officers.reduce((sum, o) => sum + o.missingHours, 0);
 
-  const agencyNudges = store.nudges.filter((n) => n.agencyId === agency.id);
-  const pendingNudgesCount = agencyNudges.filter((n) => n.status === "pending_approval").length;
-  const sentNudgesCount = agencyNudges.filter((n) => n.status === "approved_sent").length;
+  const pendingNudgesCount = nudges.filter((n) => n.status === "pending_approval").length;
+  const sentNudgesCount = nudges.filter((n) => n.status === "approved_sent").length;
 
   const missingMandatedCourseBreakdown = MANDATED_COURSE_CATALOG.map((def) => {
     let officersMissing = 0;
@@ -914,12 +995,47 @@ export function getAgencyComplianceSummary(
   };
 }
 
+export function createReadOnlySandboxPreview(existingSid?: string | null): {
+  summary: AgencyComplianceSummary;
+  nudges: OfficerNudge[];
+  receipts: AuditReceipt[];
+} {
+  if (existingSid) {
+    const peeked = getAuditPartitionStore().sandboxes.peek(`sandbox:${existingSid}`);
+    if (peeked && peeked.agency) {
+      return {
+        summary: buildSummaryFromPartition(peeked.agency, peeked.nudges),
+        nudges: [...peeked.nudges],
+        receipts: [...peeked.receipts],
+      };
+    }
+  }
+  const fresh = initPartitionState("sandbox:preview");
+  return {
+    summary: buildSummaryFromPartition(fresh.agency!, fresh.nudges),
+    nudges: fresh.nudges,
+    receipts: fresh.receipts,
+  };
+}
+
+export function getAgencyComplianceSummary(
+  partitionKey: string,
+  agencyId?: string,
+  agencyName?: string
+): AgencyComplianceSummary {
+  const state = getPartitionState(partitionKey);
+  const agency = ensureAgencyProfile(partitionKey, agencyId, agencyName);
+  return buildSummaryFromPartition(agency, state.nudges);
+}
+
 function appendReceipt(
+  partitionKey: string,
   agencyId: string,
-  entry: Omit<AuditReceipt, "id" | "agencyId" | "timestamp" | "sha256">
+  entry: Omit<AuditReceipt, "id" | "agencyId" | "timestamp" | "sha256">,
+  extraCanonicalFields?: Record<string, unknown>
 ): AuditReceipt {
-  const store = getStore();
-  const id = `rcpt-2026-${store.seq++}`;
+  const state = getPartitionState(partitionKey);
+  const id = `rcpt-2026-${state.seq++}`;
   const timestamp = new Date().toISOString();
   const base = {
     id,
@@ -929,55 +1045,35 @@ function appendReceipt(
   };
   const receipt: AuditReceipt = {
     ...base,
-    sha256: sha256Hex(JSON.stringify(base)),
+    sha256: sha256Canonical({
+      app_slug: "nuvola-audit-pack",
+      partition: partitionKey,
+      ...base,
+      ...(extraCanonicalFields ?? {}),
+    }),
   };
-  store.receipts.unshift(receipt);
+  state.receipts.unshift(receipt);
   return receipt;
 }
 
-export function listAgencyNudges(agencyId?: string): OfficerNudge[] {
-  const store = getStore();
-  const resolvedId = (agencyId ?? "").trim() || DEFAULT_AGENCY_ID;
-  return store.nudges.filter((n) => n.agencyId === resolvedId);
+export function listAgencyNudges(partitionKey: string): OfficerNudge[] {
+  const state = getPartitionState(partitionKey);
+  ensureAgencyProfile(partitionKey);
+  return [...state.nudges];
 }
 
-export function listAgencyReceipts(agencyId?: string): AuditReceipt[] {
-  const store = getStore();
-  const resolvedId = (agencyId ?? "").trim() || DEFAULT_AGENCY_ID;
-  return store.receipts.filter((r) => r.agencyId === resolvedId);
+export function listAgencyReceipts(partitionKey: string): AuditReceipt[] {
+  const state = getPartitionState(partitionKey);
+  ensureAgencyProfile(partitionKey);
+  return [...state.receipts];
 }
 
-export function draftOfficerNudge(input: {
-  officerId: string;
-  agencyId?: string;
-  agencyName?: string;
-  customNote?: string;
-  draftedBy?: string;
-  source?: "ui" | "mcp";
-}): { ok: true; nudge: OfficerNudge; receipt: AuditReceipt } | { ok: false; error: string; status: number } {
-  const store = getStore();
-  const agency = ensureAgencyProfile(input.agencyId, input.agencyName);
-
-  const rawOfficer = agency.officers.find(
-    (o) => o.id === input.officerId || o.pid === input.officerId
-  );
-  if (!rawOfficer) {
-    return {
-      ok: false,
-      error: `Officer '${input.officerId}' not found in agency '${agency.name}'.`,
-      status: 404,
-    };
-  }
-
-  const officer = computeOfficer(rawOfficer);
+function buildDeterministicNudgeText(
+  agency: AgencyProfile,
+  officer: ComputedOfficer,
+  customNote?: string
+): { subject: string; body: string } {
   const missingCourses = officer.missingMandatedCourses.map((c) => `${c.code} ${c.title}`);
-  const urgency: OfficerNudge["urgency"] =
-    officer.status === "non_compliant"
-      ? "critical"
-      : officer.status === "at_risk"
-        ? "elevated"
-        : "routine";
-
   const subject =
     officer.missingHours > 0 || missingCourses.length > 0
       ? `[Action Required] TCOLE Cycle Check-In — ${officer.missingHours} hrs & ${missingCourses.length} Mandated Course(s) Remaining`
@@ -999,8 +1095,8 @@ export function draftOfficerNudge(input: {
     bodyLines.push("");
   }
 
-  if (input.customNote && input.customNote.trim().length > 0) {
-    bodyLines.push(`Coordinator note: ${input.customNote.trim()}`);
+  if (customNote && customNote.trim().length > 0) {
+    bodyLines.push(`Coordinator note: ${customNote.trim()}`);
     bodyLines.push("");
   }
 
@@ -1011,8 +1107,70 @@ export function draftOfficerNudge(input: {
     `${agency.trainingCoordinator} — Training Coordinator, ${agency.name}`
   );
 
+  return { subject, body: bodyLines.join("\n") };
+}
+
+export function draftOfficerNudge(input: {
+  partitionKey: string;
+  officerId: string;
+  agencyId?: string;
+  agencyName?: string;
+  customNote?: string;
+  draftedBy?: string;
+  source?: "ui" | "mcp";
+  draftOverride?: {
+    subject: string;
+    body: string;
+    draftSource: "amos_qwen4" | "deterministic_fallback";
+    citedProcedures: string[];
+  };
+}):
+  | { ok: true; nudge: OfficerNudge; receipt: AuditReceipt }
+  | { ok: false; error: string; status: number } {
+  const state = getPartitionState(input.partitionKey);
+  const agency = ensureAgencyProfile(input.partitionKey, input.agencyId, input.agencyName);
+
+  const rawOfficer = agency.officers.find(
+    (o) =>
+      o.id === input.officerId ||
+      o.pid === input.officerId ||
+      o.seedId === input.officerId
+  );
+  if (!rawOfficer) {
+    return {
+      ok: false,
+      error: `Officer '${input.officerId}' not found in agency '${agency.name}'.`,
+      status: 404,
+    };
+  }
+
+  const officer = computeOfficer(rawOfficer);
+  const missingCourses = officer.missingMandatedCourses.map((c) => `${c.code} ${c.title}`);
+  const urgency: OfficerNudge["urgency"] =
+    officer.status === "non_compliant"
+      ? "critical"
+      : officer.status === "at_risk"
+        ? "elevated"
+        : "routine";
+
+  const deterministic = buildDeterministicNudgeText(agency, officer, input.customNote);
+  const subject = input.draftOverride?.subject || deterministic.subject;
+  const body = input.draftOverride?.body || deterministic.body;
+
+  const initialDraft: NudgeDraftPayload = {
+    subject,
+    body,
+    officerId: officer.id,
+    officerPid: officer.pid,
+    officerEmail: officer.email,
+    urgency,
+    missingHours: officer.missingHours,
+    missingCourses,
+  };
+  const initialDraftDigest = sha256Canonical(initialDraft);
+
   const nudge: OfficerNudge = {
-    id: `ndg-${Date.now().toString(36)}-${store.seq++}`,
+    id: `ndg-${Date.now().toString(36)}-${state.seq++}`,
     agencyId: agency.id,
     officerId: officer.id,
     officerPid: officer.pid,
@@ -1020,36 +1178,126 @@ export function draftOfficerNudge(input: {
     officerRank: officer.rank,
     officerEmail: officer.email,
     subject,
-    body: bodyLines.join("\n"),
+    body,
     missingHours: officer.missingHours,
     missingCourses,
     urgency,
     status: "pending_approval",
     autoSent: false,
     source: input.source ?? "ui",
+    draftSource: input.draftOverride?.draftSource ?? "deterministic_fallback",
     draftedBy: input.draftedBy?.trim() || agency.trainingCoordinator,
     draftedAt: new Date().toISOString(),
+    initialDraft: structuredClone(initialDraft),
+    initialDraftDigest,
+    citedProcedures: [...(input.draftOverride?.citedProcedures ?? [])],
   };
 
-  store.nudges.unshift(nudge);
+  state.nudges.unshift(nudge);
 
-  const receipt = appendReceipt(agency.id, {
-    action: "nudge_drafted",
-    actor: nudge.draftedBy,
-    source: nudge.source,
-    summary: `Drafted compliance nudge for ${officer.rank} ${officer.name} (PID #${officer.pid}) — parked in coordinator approval queue (never auto-sent).`,
-    targetId: nudge.id,
-  });
+  const receipt = appendReceipt(
+    input.partitionKey,
+    agency.id,
+    {
+      action: "nudge_drafted",
+      actor: nudge.draftedBy,
+      source: nudge.source,
+      summary: `Drafted compliance nudge for ${officer.rank} ${officer.name} (PID #${officer.pid}) — parked in coordinator approval queue (never auto-sent).`,
+      targetId: nudge.id,
+    },
+    {
+      initial_draft_digest: initialDraftDigest,
+    }
+  );
 
   return { ok: true, nudge, receipt };
 }
 
+export async function draftOfficerNudgeWithQwen(input: {
+  partitionKey: string;
+  mode: NuvolaRuntimeMode;
+  requestHeaders?: Headers;
+  officerId: string;
+  agencyId?: string;
+  agencyName?: string;
+  customNote?: string;
+  draftedBy?: string;
+  source?: "ui" | "mcp";
+}): Promise<
+  | { ok: true; nudge: OfficerNudge; receipt: AuditReceipt }
+  | { ok: false; error: string; status: number }
+> {
+  const agency = ensureAgencyProfile(input.partitionKey, input.agencyId, input.agencyName);
+  const rawOfficer = agency.officers.find(
+    (o) =>
+      o.id === input.officerId ||
+      o.pid === input.officerId ||
+      o.seedId === input.officerId
+  );
+  if (!rawOfficer) {
+    return {
+      ok: false,
+      error: `Officer '${input.officerId}' not found in agency '${agency.name}'.`,
+      status: 404,
+    };
+  }
+
+  const officer = computeOfficer(rawOfficer);
+  const deterministic = buildDeterministicNudgeText(agency, officer, input.customNote);
+
+  const drafted = await generateWithAmosQwen<{ subject: string; body: string }>({
+    appSlug: "nuvola-audit-pack",
+    taskFamily: "tcole_compliance_nudge",
+    mode: input.mode,
+    requestHeaders: input.requestHeaders,
+    systemPrompt:
+      'You are a Texas law enforcement TCOLE compliance assistant drafting respectful, exact training reminder emails for a Training Coordinator. Return JSON {"subject":"...","body":"..."} citing exact missing TCOLE course numbers and hours.',
+    userPrompt: `Agency: ${agency.name} (${agency.tcoleAgencyNumber})\nOfficer: ${officer.rank} ${officer.name} (PID #${officer.pid})\nCompleted: ${officer.cycleHoursCompleted}/${officer.cycleHoursRequired} hrs (${officer.missingHours} missing)\nMissing courses: ${officer.missingMandatedCourses.map((c) => `${c.code} ${c.title}`).join(", ") || "None"}\nCoordinator note: ${input.customNote ?? "None"}`,
+    parseOutput: (rawText) => {
+      try {
+        const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        const parsed = JSON.parse(cleaned) as { subject?: unknown; body?: unknown };
+        if (
+          typeof parsed.subject === "string" &&
+          parsed.subject.trim() &&
+          typeof parsed.body === "string" &&
+          parsed.body.trim()
+        ) {
+          return { subject: parsed.subject.trim(), body: parsed.body.trim() };
+        }
+      } catch {
+        // If plain text returned, pair with deterministic subject
+        if (rawText.length >= 20) {
+          return { subject: deterministic.subject, body: rawText };
+        }
+      }
+      return null;
+    },
+    fallback: () => deterministic,
+  });
+
+  return draftOfficerNudge({
+    ...input,
+    draftOverride: {
+      subject: drafted.output.subject,
+      body: drafted.output.body,
+      draftSource: drafted.source,
+      citedProcedures: drafted.citedProcedures,
+    },
+  });
+}
+
 export function approveAndSendNudge(input: {
+  partitionKey: string;
   nudgeId: string;
   approvedBy?: string;
-}): { ok: true; nudge: OfficerNudge; receipt: AuditReceipt } | { ok: false; error: string; status: number } {
-  const store = getStore();
-  const nudge = store.nudges.find((n) => n.id === input.nudgeId);
+  rationale?: string;
+  editedPayload?: Record<string, unknown> | null;
+}):
+  | { ok: true; nudge: OfficerNudge; receipt: AuditReceipt }
+  | { ok: false; error: string; status: number } {
+  const state = getPartitionState(input.partitionKey);
+  const nudge = state.nudges.find((n) => n.id === input.nudgeId);
   if (!nudge) {
     return { ok: false, error: `Nudge '${input.nudgeId}' not found.`, status: 404 };
   }
@@ -1061,34 +1309,71 @@ export function approveAndSendNudge(input: {
     };
   }
 
-  const agency = ensureAgencyProfile(nudge.agencyId);
+  const agency = ensureAgencyProfile(input.partitionKey, nudge.agencyId);
   const approver = input.approvedBy?.trim() || agency.trainingCoordinator;
   const approvedAt = new Date().toISOString();
-  const deliveryReference = `NUV-MAIL-${store.seq++}`;
+  const deliveryReference = `NUV-MAIL-${state.seq++}`;
+
+  const pref = resolvePreferencePair({
+    initialDraft: nudge.initialDraft,
+    initialDraftDigest: nudge.initialDraftDigest,
+    editedPayload: input.editedPayload,
+  });
+
+  if (pref.wasEdited) {
+    if (typeof pref.finalOutput.subject === "string" && pref.finalOutput.subject.trim()) {
+      nudge.subject = pref.finalOutput.subject.trim();
+    }
+    if (typeof pref.finalOutput.body === "string" && pref.finalOutput.body.trim()) {
+      nudge.body = pref.finalOutput.body.trim();
+    }
+  }
 
   nudge.status = "approved_sent";
+  nudge.finalApproved = pref.finalOutput;
+  nudge.finalOutput = pref.finalOutput;
+  nudge.finalOutputDigest = pref.finalOutputDigest;
+  nudge.wasEdited = pref.wasEdited;
+  nudge.rationale = input.rationale?.trim() || undefined;
   nudge.approvedBy = approver;
   nudge.approvedAt = approvedAt;
   nudge.deliveryReference = deliveryReference;
 
-  const receipt = appendReceipt(nudge.agencyId, {
-    action: "nudge_approved_sent",
-    actor: approver,
-    source: "ui",
-    summary: `Approved & dispatched compliance nudge to ${nudge.officerRank} ${nudge.officerName} (${nudge.officerEmail}) — ref ${deliveryReference}.`,
-    targetId: nudge.id,
-  });
+  const receipt = appendReceipt(
+    input.partitionKey,
+    nudge.agencyId,
+    {
+      action: "nudge_approved_sent",
+      actor: approver,
+      source: "ui",
+      summary: `Approved${pref.wasEdited ? " (edited)" : ""} & dispatched compliance nudge to ${nudge.officerRank} ${nudge.officerName} (${nudge.officerEmail}) — ref ${deliveryReference}.`,
+      targetId: nudge.id,
+      wasEdited: pref.wasEdited,
+    },
+    {
+      decision: "approved",
+      initial_draft_digest: pref.initialDraftDigest,
+      final_output_digest: pref.finalOutputDigest,
+      was_edited: pref.wasEdited,
+      rationale: nudge.rationale ?? "",
+    }
+  );
+  nudge.receiptSha256 = receipt.sha256;
 
   return { ok: true, nudge, receipt };
 }
 
 export function rejectNudge(input: {
+  partitionKey: string;
   nudgeId: string;
   rejectedBy?: string;
   reason?: string;
-}): { ok: true; nudge: OfficerNudge; receipt: AuditReceipt } | { ok: false; error: string; status: number } {
-  const store = getStore();
-  const nudge = store.nudges.find((n) => n.id === input.nudgeId);
+  editedPayload?: Record<string, unknown> | null;
+}):
+  | { ok: true; nudge: OfficerNudge; receipt: AuditReceipt }
+  | { ok: false; error: string; status: number } {
+  const state = getPartitionState(input.partitionKey);
+  const nudge = state.nudges.find((n) => n.id === input.nudgeId);
   if (!nudge) {
     return { ok: false, error: `Nudge '${input.nudgeId}' not found.`, status: 404 };
   }
@@ -1100,35 +1385,66 @@ export function rejectNudge(input: {
     };
   }
 
-  const agency = ensureAgencyProfile(nudge.agencyId);
+  const agency = ensureAgencyProfile(input.partitionKey, nudge.agencyId);
   const actor = input.rejectedBy?.trim() || agency.trainingCoordinator;
+  const reason = input.reason?.trim() || "Dismissed by Training Coordinator";
+
+  const pref = resolvePreferencePair({
+    initialDraft: nudge.initialDraft,
+    initialDraftDigest: nudge.initialDraftDigest,
+    editedPayload: input.editedPayload,
+  });
 
   nudge.status = "rejected";
+  nudge.finalApproved = pref.finalOutput;
+  nudge.finalOutput = pref.finalOutput;
+  nudge.finalOutputDigest = pref.finalOutputDigest;
+  nudge.wasEdited = pref.wasEdited;
+  nudge.rationale = reason;
   nudge.rejectedBy = actor;
   nudge.rejectedAt = new Date().toISOString();
-  nudge.rejectionReason = input.reason?.trim() || "Dismissed by Training Coordinator";
+  nudge.rejectionReason = reason;
 
-  const receipt = appendReceipt(nudge.agencyId, {
-    action: "nudge_rejected",
-    actor,
-    source: "ui",
-    summary: `Dismissed drafted nudge for ${nudge.officerRank} ${nudge.officerName} (PID #${nudge.officerPid}): ${nudge.rejectionReason}.`,
-    targetId: nudge.id,
-  });
+  const receipt = appendReceipt(
+    input.partitionKey,
+    nudge.agencyId,
+    {
+      action: "nudge_rejected",
+      actor,
+      source: "ui",
+      summary: `Dismissed drafted nudge for ${nudge.officerRank} ${nudge.officerName} (PID #${nudge.officerPid}): ${nudge.rejectionReason}.`,
+      targetId: nudge.id,
+      wasEdited: pref.wasEdited,
+    },
+    {
+      decision: "rejected",
+      initial_draft_digest: pref.initialDraftDigest,
+      final_output_digest: pref.finalOutputDigest,
+      was_edited: pref.wasEdited,
+      rationale: reason,
+    }
+  );
+  nudge.receiptSha256 = receipt.sha256;
 
   return { ok: true, nudge, receipt };
 }
 
 export function recordOfficerCourseCompletion(input: {
+  partitionKey: string;
   agencyId?: string;
   officerId: string;
   courseKey: MandatedCourseKey;
   verifiedBy?: string;
-}): { ok: true; officer: ComputedOfficer; receipt: AuditReceipt } | { ok: false; error: string; status: number } {
-  const store = getStore();
-  const agency = ensureAgencyProfile(input.agencyId);
+}):
+  | { ok: true; officer: ComputedOfficer; receipt: AuditReceipt }
+  | { ok: false; error: string; status: number } {
+  const state = getPartitionState(input.partitionKey);
+  const agency = ensureAgencyProfile(input.partitionKey, input.agencyId);
   const rawOfficer = agency.officers.find(
-    (o) => o.id === input.officerId || o.pid === input.officerId
+    (o) =>
+      o.id === input.officerId ||
+      o.pid === input.officerId ||
+      o.seedId === input.officerId
   );
   if (!rawOfficer) {
     return { ok: false, error: `Officer '${input.officerId}' not found.`, status: 404 };
@@ -1136,19 +1452,23 @@ export function recordOfficerCourseCompletion(input: {
 
   const course = rawOfficer.mandatedCourses[input.courseKey];
   if (!course) {
-    return { ok: false, error: `Unknown mandated course key '${input.courseKey}'.`, status: 400 };
+    return {
+      ok: false,
+      error: `Unknown mandated course key '${input.courseKey}'.`,
+      status: 400,
+    };
   }
 
   const today = new Date().toISOString().slice(0, 10);
   const certCode = course.code.replace(/[^0-9]/g, "");
   course.status = "completed";
   course.completedAt = today;
-  course.certificateId = `NUV-${certCode}-${rawOfficer.pid}-${store.seq++}`;
+  course.certificateId = `NUV-${certCode}-${rawOfficer.pid}-${state.seq++}`;
 
   const updated = computeOfficer(rawOfficer);
   const actor = input.verifiedBy?.trim() || agency.trainingCoordinator;
 
-  const receipt = appendReceipt(agency.id, {
+  const receipt = appendReceipt(input.partitionKey, agency.id, {
     action: "course_verified",
     actor,
     source: "ui",
@@ -1159,19 +1479,27 @@ export function recordOfficerCourseCompletion(input: {
   return { ok: true, officer: updated, receipt };
 }
 
-export function generateInspectionBinder(input?: {
+export function generateInspectionBinder(input: {
+  partitionKey: string;
   agencyId?: string;
   agencyName?: string;
   requestedBy?: string;
   source?: "ui" | "mcp";
 }): { binder: InspectionBinder; receipt: AuditReceipt } {
-  const store = getStore();
-  const summary = getAgencyComplianceSummary(input?.agencyId, input?.agencyName);
+  const state = getPartitionState(input.partitionKey);
+  const summary = getAgencyComplianceSummary(
+    input.partitionKey,
+    input.agencyId,
+    input.agencyName
+  );
   const generatedAt = new Date().toISOString();
   const dateStamp = generatedAt.slice(0, 10).replace(/-/g, "");
-  const slugUpper = summary.agency.id.toUpperCase().replace(/[^A-Z0-9]+/g, "").slice(0, 8);
-  const binderId = `BND-${dateStamp}-${slugUpper}-${store.seq++}`;
-  const requestedBy = input?.requestedBy?.trim() || summary.agency.trainingCoordinator;
+  const slugUpper = summary.agency.id
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "")
+    .slice(0, 8);
+  const binderId = `BND-${dateStamp}-${slugUpper}-${state.seq++}`;
+  const requestedBy = input.requestedBy?.trim() || summary.agency.trainingCoordinator;
 
   const rosterChecklist = summary.officers.map((o) => {
     const totalMandated = MANDATED_COURSE_CATALOG.length;
@@ -1229,7 +1557,7 @@ export function generateInspectionBinder(input?: {
       targetCompletionDate: o.status === "non_compliant" ? "Within 14 days" : "Within 30 days",
     }));
 
-  const governanceAuditTrail = listAgencyReceipts(summary.agency.id).slice(0, 15);
+  const governanceAuditTrail = listAgencyReceipts(input.partitionKey).slice(0, 15);
 
   const mdLines: string[] = [
     `# TCOLE / State POST Inspection Readiness Binder`,
@@ -1259,7 +1587,8 @@ export function generateInspectionBinder(input?: {
     `| Course Code | Mandated Title | Hours | Missing | In Progress |`,
     `| --- | --- | --- | --- | --- |`,
     ...summary.missingMandatedCourseBreakdown.map(
-      (c) => `| ${c.code} | ${c.title} | ${c.hours} | ${c.officersMissing} | ${c.officersInProgress} |`
+      (c) =>
+        `| ${c.code} | ${c.title} | ${c.hours} | ${c.officersMissing} | ${c.officersInProgress} |`
     ),
     ``,
     `## 3. Officer PID & Roster Verification Checklist`,
@@ -1298,15 +1627,14 @@ export function generateInspectionBinder(input?: {
   ];
 
   const markdown = mdLines.join("\n");
-  const integritySha256 = sha256Hex(
-    JSON.stringify({
-      binderId,
-      agencyId: summary.agency.id,
-      generatedAt,
-      rosterChecklist,
-      completionReceipts,
-    })
-  );
+  const integritySha256 = sha256Canonical({
+    binderId,
+    partition: input.partitionKey,
+    agencyId: summary.agency.id,
+    generatedAt,
+    rosterChecklist,
+    completionReceipts,
+  });
 
   const binder: InspectionBinder = {
     binderId,
@@ -1323,10 +1651,10 @@ export function generateInspectionBinder(input?: {
     markdown,
   };
 
-  const receipt = appendReceipt(summary.agency.id, {
+  const receipt = appendReceipt(input.partitionKey, summary.agency.id, {
     action: "binder_generated",
     actor: requestedBy,
-    source: input?.source ?? "ui",
+    source: input.source ?? "ui",
     summary: `Generated TCOLE/POST Inspection Binder ${binderId} (${summary.metrics.compliancePct}% compliant, ${rosterChecklist.length} officers, SHA-256 ${integritySha256.slice(0, 12)}...).`,
     targetId: binderId,
   });

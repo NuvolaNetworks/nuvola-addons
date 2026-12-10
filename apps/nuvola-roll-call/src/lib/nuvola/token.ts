@@ -13,6 +13,8 @@ export interface NuvolaLaunchClaims {
   plugin_listing_id: string | number;
   plugin_slug: string;
   corporation_id: string | number;
+  academy_id?: string | number;
+  agency_id?: string | number;
   corporation_name: string;
   user_id: string | number;
   user_name: string;
@@ -30,6 +32,8 @@ export interface NuvolaCallClaims {
   plugin_listing_id: string | number;
   plugin_slug: string;
   corporation_id: string | number;
+  academy_id?: string | number;
+  agency_id?: string | number;
   user_id: string | number;
   membership: string;
   granted_scopes: string[];
@@ -43,6 +47,8 @@ export interface NuvolaSessionClaims {
   plugin_listing_id: string | number;
   plugin_slug: string;
   corporation_id: string | number;
+  academy_id?: string | number;
+  agency_id?: string | number;
   corporation_name: string;
   user_id: string | number;
   user_name: string;
@@ -174,26 +180,32 @@ export function verifyHs256Jwt<T extends { purpose: string; iat: number; exp: nu
     throw new NuvolaAuthError("Nuvola token issued in the future", 401, "INVALID_IAT_FUTURE");
   }
 
-  if (!Array.isArray(claims.granted_scopes) || !claims.granted_scopes.every((s) => typeof s === "string")) {
+  const rawScopes = claims.granted_scopes ?? claims.scopes;
+  if (!Array.isArray(rawScopes) || !rawScopes.every((s) => typeof s === "string")) {
     throw new NuvolaAuthError("Missing or malformed granted_scopes claim", 401, "INVALID_SCOPES");
   }
+  claims.granted_scopes = rawScopes;
 
   return claims as unknown as T;
 }
 
 export function verifyNuvolaLaunchToken(token: string, secret?: string, nowSec?: number): NuvolaLaunchClaims {
   const claims = verifyHs256Jwt<NuvolaLaunchClaims>(token, NUVOLA_LAUNCH_PURPOSE, secret, nowSec);
-  if (!claims.jti || !claims.user_id || !claims.corporation_id || !claims.plugin_slug) {
+  const orgId = claims.corporation_id || claims.academy_id || claims.agency_id;
+  if (!claims.jti || !claims.user_id || !orgId || !claims.plugin_slug) {
     throw new NuvolaAuthError("Launch token missing required identity claims", 401, "INCOMPLETE_LAUNCH_CLAIMS");
   }
+  claims.corporation_id = orgId;
   return claims;
 }
 
 export function verifyNuvolaCallToken(token: string, secret?: string, nowSec?: number): NuvolaCallClaims {
   const claims = verifyHs256Jwt<NuvolaCallClaims>(token, NUVOLA_CALL_PURPOSE, secret, nowSec);
-  if (!claims.plugin_call_id || !claims.user_id || !claims.corporation_id || !claims.plugin_slug) {
+  const orgId = claims.corporation_id || claims.academy_id || claims.agency_id;
+  if (!claims.plugin_call_id || !claims.user_id || !orgId || !claims.plugin_slug) {
     throw new NuvolaAuthError("Call token missing required call claims", 401, "INCOMPLETE_CALL_CLAIMS");
   }
+  claims.corporation_id = orgId;
   return claims;
 }
 
@@ -204,12 +216,22 @@ export function signNuvolaSessionToken(
   nowSec = Math.floor(Date.now() / 1000)
 ): string {
   const resolvedSecret = getNuvolaSigningSecret(secret);
+  const orgId = launchClaims.corporation_id || launchClaims.academy_id || launchClaims.agency_id;
+  if (!orgId) {
+    throw new NuvolaAuthError(
+      "Cannot sign session token without corporation_id / academy_id",
+      401,
+      "INCOMPLETE_LAUNCH_CLAIMS"
+    );
+  }
   const sessionPayload: NuvolaSessionClaims = {
     purpose: NUVOLA_SESSION_PURPOSE,
     jti: randomUUID(),
     plugin_listing_id: launchClaims.plugin_listing_id,
     plugin_slug: launchClaims.plugin_slug || PLUGIN_SLUG,
-    corporation_id: launchClaims.corporation_id,
+    corporation_id: orgId,
+    ...(launchClaims.academy_id !== undefined ? { academy_id: launchClaims.academy_id } : {}),
+    ...(launchClaims.agency_id !== undefined ? { agency_id: launchClaims.agency_id } : {}),
     corporation_name: launchClaims.corporation_name,
     user_id: launchClaims.user_id,
     user_name: launchClaims.user_name,
@@ -225,9 +247,11 @@ export function signNuvolaSessionToken(
 
 export function verifyNuvolaSessionToken(token: string, secret?: string, nowSec?: number): NuvolaSessionClaims {
   const claims = verifyHs256Jwt<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, secret, nowSec);
-  if (!claims.user_id || !claims.corporation_id) {
+  const orgId = claims.corporation_id || claims.academy_id || claims.agency_id;
+  if (!claims.user_id || !orgId) {
     throw new NuvolaAuthError("Session token missing supervisor identity claims", 401, "INCOMPLETE_SESSION_CLAIMS");
   }
+  claims.corporation_id = orgId;
   return claims;
 }
 

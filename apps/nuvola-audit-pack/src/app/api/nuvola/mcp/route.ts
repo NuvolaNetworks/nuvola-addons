@@ -1,11 +1,10 @@
+import { hasScopes } from "../../../../lib/nuvola/token.ts";
 import {
-  extractBearerToken,
-  hasScopes,
-  verifyNuvolaCallToken,
-  type NuvolaCallClaims,
-} from "../../../../lib/nuvola/token.ts";
+  NuvolaRuntimeAuthError,
+  resolveNuvolaMcpContext,
+} from "../../../../lib/nuvola/runtime.ts";
 import {
-  draftOfficerNudge,
+  draftOfficerNudgeWithQwen,
   generateInspectionBinder,
   getAgencyComplianceSummary,
 } from "../../../../lib/audit/store.ts";
@@ -36,7 +35,7 @@ export const NUVOLA_AUDIT_MCP_TOOLS: readonly McpToolDefinition[] = [
         agency_id: {
           type: "string",
           description:
-            "Optional agency identifier override. Defaults to the agency/academy from the verified Nuvola call token.",
+            "Informational agency label; tenant routing is strictly pinned to the verified Nuvola call token.",
         },
         include_roster: {
           type: "boolean",
@@ -57,7 +56,7 @@ export const NUVOLA_AUDIT_MCP_TOOLS: readonly McpToolDefinition[] = [
         agency_id: {
           type: "string",
           description:
-            "Optional agency identifier override. Defaults to the agency/academy from the verified Nuvola call token.",
+            "Informational agency label; tenant routing is strictly pinned to the verified Nuvola call token.",
         },
         requested_by: {
           type: "string",
@@ -82,7 +81,8 @@ export const NUVOLA_AUDIT_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         agency_id: {
           type: "string",
-          description: "Optional agency identifier override.",
+          description:
+            "Informational agency label; tenant routing is strictly pinned to the verified Nuvola call token.",
         },
         custom_note: {
           type: "string",
@@ -123,24 +123,6 @@ function jsonRpcResult(id: string | number | null, result: unknown): Response {
   });
 }
 
-function resolveAgencyContext(
-  claims: NuvolaCallClaims,
-  argAgencyId: unknown
-): { agencyId: string; agencyName?: string } {
-  const explicit = typeof argAgencyId === "string" && argAgencyId.trim() ? argAgencyId.trim() : "";
-  if (explicit) {
-    return { agencyId: explicit, agencyName: claims.agency_name };
-  }
-  const fromClaims =
-    (typeof claims.agency_id === "string" && claims.agency_id.trim()) ||
-    (typeof claims.academy_slug === "string" && claims.academy_slug.trim()) ||
-    claims.academy_id;
-  return {
-    agencyId: fromClaims || "parmer-county-so",
-    agencyName: claims.agency_name ?? claims.academy_name,
-  };
-}
-
 export async function GET(): Promise<Response> {
   return Response.json({
     ok: true,
@@ -156,22 +138,16 @@ export async function GET(): Promise<Response> {
 }
 
 export async function POST(request: Request): Promise<Response> {
-  const bearer = extractBearerToken(request.headers.get("authorization"));
-  if (!bearer) {
-    return jsonRpcError(
-      null,
-      -32001,
-      "Missing Authorization: Bearer <nuvola:plugin:call> token.",
-      401,
-      { code: "bearer_missing" }
-    );
-  }
-
-  const verified = verifyNuvolaCallToken(bearer);
-  if (!verified.ok) {
-    return jsonRpcError(null, -32001, verified.error, verified.status, {
-      code: verified.code,
-    });
+  let mcpCtx;
+  try {
+    mcpCtx = resolveNuvolaMcpContext(request);
+  } catch (err) {
+    if (err instanceof NuvolaRuntimeAuthError) {
+      return jsonRpcError(null, -32001, err.message, err.status, {
+        code: err.code,
+      });
+    }
+    return jsonRpcError(null, -32001, "Invalid Nuvola call token.", 401);
   }
 
   let body: JsonRpcRequest;
@@ -183,10 +159,13 @@ export async function POST(request: Request): Promise<Response> {
 
   const id = body.id !== undefined ? body.id : null;
   if (body.jsonrpc !== "2.0" || typeof body.method !== "string") {
-    return jsonRpcError(id, -32600, "Invalid Request: expected jsonrpc='2.0' and string method.", 400);
+    return jsonRpcError(
+      id,
+      -32600,
+      "Invalid Request: expected jsonrpc='2.0' and string method.",
+      400
+    );
   }
-
-  const claims = verified.claims;
 
   if (body.method === "initialize") {
     return jsonRpcResult(id, {
@@ -199,9 +178,10 @@ export async function POST(request: Request): Promise<Response> {
         version: "1.0.0",
       },
       nuvola: {
-        academy_id: claims.academy_id,
-        agency_id: claims.agency_id ?? claims.academy_slug ?? claims.academy_id,
-        granted_scopes: claims.scopes,
+        mode: mcpCtx.mode,
+        tenant_key: mcpCtx.tenantKey,
+        agency_id: mcpCtx.agencyId,
+        granted_scopes: mcpCtx.scopes,
       },
     });
   }
@@ -241,7 +221,7 @@ export async function POST(request: Request): Promise<Response> {
       });
     }
 
-    if (!hasScopes(claims.scopes, tool.requiredScopes)) {
+    if (!hasScopes(mcpCtx.scopes, tool.requiredScopes)) {
       return jsonRpcError(
         id,
         -32003,
@@ -251,15 +231,18 @@ export async function POST(request: Request): Promise<Response> {
           code: "insufficient_scopes",
           tool: tool.name,
           required_scopes: tool.requiredScopes,
-          granted_scopes: claims.scopes,
+          granted_scopes: mcpCtx.scopes,
         }
       );
     }
 
-    const { agencyId, agencyName } = resolveAgencyContext(claims, args.agency_id);
-
+    // Strict tenant isolation: ALWAYS route to mcpCtx.partitionKey, NEVER let args.agency_id override!
     if (tool.name === "get_agency_compliance_summary") {
-      const summary = getAgencyComplianceSummary(agencyId, agencyName);
+      const summary = getAgencyComplianceSummary(
+        mcpCtx.partitionKey,
+        mcpCtx.agencyId,
+        mcpCtx.agencyName
+      );
       const includeRoster = args.include_roster !== false;
       const payload = {
         agency: summary.agency,
@@ -284,7 +267,9 @@ export async function POST(request: Request): Promise<Response> {
                 cycleHoursRequired: o.cycleHoursRequired,
                 missingHours: o.missingHours,
                 status: o.status,
-                missingMandatedCourses: o.missingMandatedCourses.map((c) => `${c.code} ${c.title}`),
+                missingMandatedCourses: o.missingMandatedCourses.map(
+                  (c) => `${c.code} ${c.title}`
+                ),
               })),
             }
           : {}),
@@ -301,11 +286,12 @@ export async function POST(request: Request): Promise<Response> {
       const requestedBy =
         typeof args.requested_by === "string" && args.requested_by.trim()
           ? args.requested_by.trim()
-          : claims.user_name ?? "Nuvola MCP Operator";
+          : mcpCtx.userName ?? "Nuvola MCP Operator";
 
       const { binder, receipt } = generateInspectionBinder({
-        agencyId,
-        agencyName,
+        partitionKey: mcpCtx.partitionKey,
+        agencyId: mcpCtx.agencyId,
+        agencyName: mcpCtx.agencyName,
         requestedBy,
         source: "mcp",
       });
@@ -334,12 +320,17 @@ export async function POST(request: Request): Promise<Response> {
       }
 
       const customNote = typeof args.custom_note === "string" ? args.custom_note : undefined;
-      const result = draftOfficerNudge({
+      const result = await draftOfficerNudgeWithQwen({
+        partitionKey: mcpCtx.partitionKey,
+        mode: mcpCtx.mode,
+        requestHeaders: new Headers(request.headers),
         officerId,
-        agencyId,
-        agencyName,
+        agencyId: mcpCtx.agencyId,
+        agencyName: mcpCtx.agencyName,
         customNote,
-        draftedBy: claims.user_name ? `${claims.user_name} (via MCP)` : "AMOS Audit Assistant (MCP)",
+        draftedBy: mcpCtx.userName
+          ? `${mcpCtx.userName} (via MCP)`
+          : "AMOS Audit Assistant (MCP)",
         source: "mcp",
       });
 

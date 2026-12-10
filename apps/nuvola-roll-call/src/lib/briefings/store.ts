@@ -1,4 +1,16 @@
 import { randomUUID } from "node:crypto";
+import {
+  BoundedSandboxStore,
+  SANDBOX_MAX_SESSIONS,
+  SANDBOX_TTL_MS,
+  SANDBOX_TTL_SECONDS,
+  clearRecentEpisodes,
+  deepClone,
+  emitOrganismEpisode,
+  generateWithAmosQwen,
+  sha256Canonical,
+  type RuntimeContext,
+} from "../nuvola/runtime.ts";
 
 export type BriefingTopic =
   | "legislative_update"
@@ -16,6 +28,16 @@ export interface QuizQuestion {
   options: [string, string, string, string];
   correctIndex: number;
   rationale: string;
+}
+
+export interface BriefingDraftPayload {
+  title: string;
+  summary: string;
+  talkingPoints: string[];
+  statutoryCitations: string[];
+  supervisorPrompt: string;
+  fieldTakeaway: string;
+  targetShifts: string[];
 }
 
 export interface RollCallBriefing {
@@ -39,6 +61,15 @@ export interface RollCallBriefing {
   approvedAt?: string;
   approvedBy?: string;
   approvalReceiptId?: string;
+  approvalReceiptHash?: string;
+  approvalRationale?: string;
+  initialDraft: BriefingDraftPayload;
+  initialDraftDigest: string;
+  finalOutput?: BriefingDraftPayload;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
+  citedProcedures?: string[];
+  draftingModel?: string;
   source: "seeded" | "ai_generated" | "mcp_generated";
   agencyId: string;
 }
@@ -64,6 +95,7 @@ export interface AttendanceRecord {
 
 export interface AuditReceipt {
   id: string;
+  receiptHash: string;
   action:
     | "briefing.generated"
     | "briefing.approved"
@@ -77,6 +109,9 @@ export interface AuditReceipt {
   summary: string;
   timestamp: string;
   governanceStatus: "auto_logged" | "human_approved" | "pending_human_review";
+  initialDraftDigest?: string;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
   metadata?: Record<string, string | number | boolean>;
 }
 
@@ -116,8 +151,59 @@ function makeReceiptId(prefix: string): string {
   return `rcpt_${prefix}_${randomUUID().slice(0, 8)}`;
 }
 
+export function extractBriefingDraftPayload(
+  b: Pick<
+    RollCallBriefing,
+    | "title"
+    | "summary"
+    | "talkingPoints"
+    | "statutoryCitations"
+    | "supervisorPrompt"
+    | "fieldTakeaway"
+    | "targetShifts"
+  >
+): BriefingDraftPayload {
+  return {
+    title: b.title,
+    summary: b.summary,
+    talkingPoints: [...b.talkingPoints],
+    statutoryCitations: [...b.statutoryCitations],
+    supervisorPrompt: b.supervisorPrompt,
+    fieldTakeaway: b.fieldTakeaway,
+    targetShifts: [...b.targetShifts],
+  };
+}
+
+type RawSeedBriefing = Omit<RollCallBriefing, "initialDraft" | "initialDraftDigest">;
+type RawSeedReceipt = Omit<AuditReceipt, "receiptHash">;
+
+function hydrateBriefingDraftFields(raw: RawSeedBriefing, agencyOverride?: string): RollCallBriefing {
+  const payload = extractBriefingDraftPayload(raw);
+  const digest = sha256Canonical(payload);
+  return {
+    ...deepClone(raw),
+    agencyId: agencyOverride ?? raw.agencyId,
+    initialDraft: deepClone(payload),
+    initialDraftDigest: digest,
+    ...(raw.status === "approved"
+      ? {
+          finalOutput: deepClone(payload),
+          finalOutputDigest: digest,
+          wasEdited: false,
+        }
+      : {}),
+  };
+}
+
+function hydrateSeedReceipt(raw: RawSeedReceipt): AuditReceipt {
+  return {
+    ...deepClone(raw),
+    receiptHash: sha256Canonical(raw),
+  };
+}
+
 function createInitialState(): RollCallStoreState {
-  const briefings: RollCallBriefing[] = [
+  const rawBriefings: RawSeedBriefing[] = [
     {
       id: "rc-leg-2026-01",
       code: "RC-2026-041",
@@ -648,7 +734,7 @@ function createInitialState(): RollCallStoreState {
     },
   ];
 
-  const receipts: AuditReceipt[] = [
+  const rawReceipts: RawSeedReceipt[] = [
     {
       id: "rcpt_gen_seed0046",
       action: "briefing.generated",
@@ -700,34 +786,119 @@ function createInitialState(): RollCallStoreState {
   ];
 
   return {
-    briefings,
-    attendance,
-    receipts,
+    briefings: rawBriefings.map((b) => hydrateBriefingDraftFields(b)),
+    attendance: deepClone(attendance),
+    receipts: rawReceipts.map((r) => hydrateSeedReceipt(r)),
     sequence: 46,
   };
 }
 
+function createInitialTenantState(tenantKey: string): RollCallStoreState {
+  const seed = createInitialState();
+  // Authenticated tenant starts strictly isolated with statewide approved TCOLE reference templates only
+  // (zero cross-agency attendance rows, zero cross-agency pending drafts, zero cross-agency receipts).
+  const tenantBriefings = seed.briefings
+    .filter((b) => b.status === "approved")
+    .map((b) => ({
+      ...deepClone(b),
+      agencyId: tenantKey,
+    }));
+  return {
+    briefings: tenantBriefings,
+    attendance: [],
+    receipts: [],
+    sequence: 46,
+  };
+}
+
+interface PartitionedRollCallStores {
+  tenants: Map<string, RollCallStoreState>;
+  sandboxes: BoundedSandboxStore<RollCallStoreState>;
+}
+
 const globalForStore = globalThis as typeof globalThis & {
-  __nuvolaRollCallStore?: RollCallStoreState;
+  __nuvolaRollCallPartitions?: PartitionedRollCallStores;
 };
 
-function getStore(): RollCallStoreState {
-  if (!globalForStore.__nuvolaRollCallStore) {
-    globalForStore.__nuvolaRollCallStore = createInitialState();
+function getPartitions(): PartitionedRollCallStores {
+  if (!globalForStore.__nuvolaRollCallPartitions) {
+    globalForStore.__nuvolaRollCallPartitions = {
+      tenants: new Map<string, RollCallStoreState>(),
+      sandboxes: new BoundedSandboxStore<RollCallStoreState>(
+        SANDBOX_MAX_SESSIONS,
+        SANDBOX_TTL_MS
+      ),
+    };
   }
-  return globalForStore.__nuvolaRollCallStore;
+  return globalForStore.__nuvolaRollCallPartitions;
+}
+
+function getStore(partitionKey: string): RollCallStoreState {
+  const partitions = getPartitions();
+  if (partitionKey.startsWith("tenant:")) {
+    const tenantKey = partitionKey.slice("tenant:".length) || "unknown";
+    let existing = partitions.tenants.get(partitionKey);
+    if (!existing) {
+      existing = createInitialTenantState(tenantKey);
+      partitions.tenants.set(partitionKey, existing);
+    }
+    return existing;
+  }
+
+  const sandboxKey = partitionKey.startsWith("sandbox:")
+    ? partitionKey
+    : `sandbox:${partitionKey}`;
+  return partitions.sandboxes.getOrCreate(sandboxKey, () => createInitialState());
 }
 
 export function resetRollCallStore(): void {
-  globalForStore.__nuvolaRollCallStore = createInitialState();
+  const partitions = getPartitions();
+  partitions.tenants.clear();
+  partitions.sandboxes.clear();
+  clearRecentEpisodes();
 }
 
-export function listBriefings(filters?: {
-  topic?: string | null;
-  status?: string | null;
-  search?: string | null;
-}): RollCallBriefing[] {
-  const store = getStore();
+export function getPartitionDiagnostics() {
+  const partitions = getPartitions();
+  return {
+    activeTenantCount: partitions.tenants.size,
+    activeSandboxSessions: partitions.sandboxes.size,
+    maxSandboxSessions: SANDBOX_MAX_SESSIONS,
+    sandboxTtlSeconds: SANDBOX_TTL_SECONDS,
+  };
+}
+
+export function getSandboxSeedPreview() {
+  const seed = createInitialState();
+  const approvedCount = seed.briefings.filter((b) => b.status === "approved").length;
+  const pendingApprovalCount = seed.briefings.filter((b) => b.status === "pending_approval").length;
+  const totalAttendance = seed.attendance.length;
+  const passedCount = seed.attendance.filter((a) => a.passed).length;
+  const passRate = totalAttendance > 0 ? Math.round((passedCount / totalAttendance) * 100) : 100;
+  return {
+    briefings: seed.briefings,
+    attendance: seed.attendance,
+    receipts: seed.receipts.slice(0, 40),
+    stats: {
+      totalBriefings: seed.briefings.length,
+      approvedCount,
+      pendingApprovalCount,
+      totalAttendance,
+      passRate,
+      totalReceipts: seed.receipts.length,
+    },
+  };
+}
+
+export function listBriefings(
+  partitionKey: string,
+  filters?: {
+    topic?: string | null;
+    status?: string | null;
+    search?: string | null;
+  }
+): RollCallBriefing[] {
+  const store = getStore(partitionKey);
   return store.briefings.filter((b) => {
     if (filters?.topic && filters.topic !== "all" && b.topic !== filters.topic) {
       return false;
@@ -753,22 +924,28 @@ export function listBriefings(filters?: {
   });
 }
 
-export function getBriefingById(id: string): RollCallBriefing | undefined {
-  return getStore().briefings.find((b) => b.id === id);
+export function getBriefingById(
+  partitionKey: string,
+  id: string
+): RollCallBriefing | undefined {
+  return getStore(partitionKey).briefings.find((b) => b.id === id);
 }
 
-export function listAttendance(briefingId?: string | null): AttendanceRecord[] {
-  const store = getStore();
+export function listAttendance(
+  partitionKey: string,
+  briefingId?: string | null
+): AttendanceRecord[] {
+  const store = getStore(partitionKey);
   if (!briefingId) return [...store.attendance];
   return store.attendance.filter((a) => a.briefingId === briefingId);
 }
 
-export function listReceipts(limit = 50): AuditReceipt[] {
-  return getStore().receipts.slice(0, limit);
+export function listReceipts(partitionKey: string, limit = 50): AuditReceipt[] {
+  return getStore(partitionKey).receipts.slice(0, limit);
 }
 
-export function getStoreStats() {
-  const store = getStore();
+export function getStoreStats(partitionKey: string) {
+  const store = getStore(partitionKey);
   const approvedCount = store.briefings.filter((b) => b.status === "approved").length;
   const pendingApprovalCount = store.briefings.filter((b) => b.status === "pending_approval").length;
   const totalAttendance = store.attendance.length;
@@ -795,6 +972,7 @@ export interface GenerateBriefingInput {
   createdBy?: string;
   source?: "ai_generated" | "mcp_generated";
   agencyId?: string;
+  runtime?: RuntimeContext;
 }
 
 const TOPIC_BLUEPRINTS: Record<
@@ -1146,27 +1324,88 @@ const TOPIC_BLUEPRINTS: Record<
   },
 };
 
-export function generateRollCallBriefing(input: GenerateBriefingInput): {
+interface QwenBriefingDraftShape {
+  title: string;
+  summary: string;
+  talkingPoints: string[];
+  statutoryCitations: string[];
+  supervisorPrompt: string;
+  fieldTakeaway: string;
+  quiz: [QuizQuestion, QuizQuestion, QuizQuestion];
+}
+
+export function normalizeEditedBriefingPayload(
+  base: BriefingDraftPayload,
+  rawEdit: Record<string, unknown>
+): BriefingDraftPayload {
+  const nextTitle =
+    typeof rawEdit.title === "string" && rawEdit.title.trim() ? rawEdit.title.trim() : base.title;
+  const nextSummary =
+    typeof rawEdit.summary === "string" && rawEdit.summary.trim()
+      ? rawEdit.summary.trim()
+      : base.summary;
+  const nextTalkingPoints =
+    Array.isArray(rawEdit.talkingPoints) &&
+    rawEdit.talkingPoints.some((p) => typeof p === "string" && p.trim().length > 0)
+      ? rawEdit.talkingPoints
+          .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+          .map((p) => p.trim())
+      : [...base.talkingPoints];
+  const nextCitations =
+    Array.isArray(rawEdit.statutoryCitations) &&
+    rawEdit.statutoryCitations.some((c) => typeof c === "string" && c.trim().length > 0)
+      ? rawEdit.statutoryCitations
+          .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+          .map((c) => c.trim())
+      : [...base.statutoryCitations];
+  const promptCandidate =
+    typeof rawEdit.supervisorPrompt === "string" && rawEdit.supervisorPrompt.trim()
+      ? rawEdit.supervisorPrompt.trim()
+      : typeof rawEdit.discussionPrompt === "string" && rawEdit.discussionPrompt.trim()
+        ? rawEdit.discussionPrompt.trim()
+        : base.supervisorPrompt;
+  const nextFieldTakeaway =
+    typeof rawEdit.fieldTakeaway === "string" && rawEdit.fieldTakeaway.trim()
+      ? rawEdit.fieldTakeaway.trim()
+      : base.fieldTakeaway;
+  const nextTargetShifts =
+    Array.isArray(rawEdit.targetShifts) &&
+    rawEdit.targetShifts.some((s) => typeof s === "string" && s.trim().length > 0)
+      ? rawEdit.targetShifts
+          .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          .map((s) => s.trim())
+      : [...base.targetShifts];
+
+  return {
+    title: nextTitle,
+    summary: nextSummary,
+    talkingPoints: nextTalkingPoints,
+    statutoryCitations: nextCitations,
+    supervisorPrompt: promptCandidate,
+    fieldTakeaway: nextFieldTakeaway,
+    targetShifts: nextTargetShifts,
+  };
+}
+
+export async function generateRollCallBriefing(
+  partitionKey: string,
+  input: GenerateBriefingInput
+): Promise<{
   briefing: RollCallBriefing;
   receipt: AuditReceipt;
-} {
-  const store = getStore();
+}> {
+  const store = getStore(partitionKey);
   const topic: BriefingTopic = VALID_TOPICS.includes(input.topic) ? input.topic : "legislative_update";
   const focusArea = input.focusArea.trim() || "Patrol Field Refresher";
   const jurisdiction = (input.jurisdiction ?? "Texas / TCOLE").trim() || "Texas / TCOLE";
   const blueprint = TOPIC_BLUEPRINTS[topic];
 
-  store.sequence += 1;
-  const code = `RC-2026-${String(store.sequence).padStart(3, "0")}`;
-  const id = `rc-${topic.slice(0, 4)}-${randomUUID().slice(0, 8)}`;
-  const now = new Date().toISOString();
-
-  const title =
+  const defaultTitle =
     input.title && input.title.trim()
       ? input.title.trim()
       : `${TOPIC_LABELS[topic]}: ${focusArea}`;
 
-  const citations = [
+  const defaultCitations = [
     ...(input.statutoryFocus?.trim() ? [input.statutoryFocus.trim()] : []),
     ...blueprint.defaultCitations,
   ].slice(0, 4);
@@ -1176,35 +1415,140 @@ export function generateRollCallBriefing(input: GenerateBriefingInput): {
       ? input.targetShifts
       : ["Alpha Shift (0600-1400)", "Bravo Shift (1400-2200)", "Charlie Shift (2200-0600)"];
 
+  const buildFallbackContent = (): QwenBriefingDraftShape => ({
+    title: defaultTitle,
+    summary: `5-minute shift briefing covering ${focusArea} (${jurisdiction}), including supervisor talking points, statutory citations, a 60-second roll-call scenario, and a 3-question officer sign-off check.`,
+    talkingPoints: blueprint.talkingPoints(focusArea, jurisdiction),
+    statutoryCitations: defaultCitations,
+    supervisorPrompt: blueprint.supervisorPrompt(focusArea),
+    fieldTakeaway: blueprint.fieldTakeaway(focusArea),
+    quiz: blueprint.quiz(focusArea),
+  });
+
+  const qwenResult = await generateWithAmosQwen<QwenBriefingDraftShape>({
+    taskFamily: "roll_call_briefing",
+    mode: input.runtime?.mode ?? "sandbox",
+    forwardAuthHeader: input.runtime?.forwardAuthHeader,
+    forwardAmosIdentity: input.runtime?.forwardAmosIdentity,
+    systemPrompt:
+      "You are a law enforcement TCOLE / POST shift training coordinator drafting a concise 5-minute roll-call briefing card. Respond ONLY with valid JSON containing keys: title (string), summary (string), talkingPoints (array of 4 strings), statutoryCitations (array of 2-4 strings), supervisorPrompt (string), fieldTakeaway (string).",
+    userPrompt: JSON.stringify({
+      topic,
+      topicLabel: TOPIC_LABELS[topic],
+      tcoleCourseCode: blueprint.tcole,
+      focusArea,
+      jurisdiction,
+      customTitle: input.title?.trim() || undefined,
+      statutoryFocus: input.statutoryFocus?.trim() || undefined,
+    }),
+    fallback: buildFallbackContent,
+    parseResponse: (rawText, fallbackVal) => {
+      try {
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        const talkingPoints = Array.isArray(parsed.talkingPoints)
+          ? parsed.talkingPoints
+              .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+              .map((p) => p.trim())
+          : [];
+        if (talkingPoints.length < 2) return null;
+
+        const statutoryCitations = Array.isArray(parsed.statutoryCitations)
+          ? parsed.statutoryCitations
+              .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+              .map((c) => c.trim())
+          : [];
+
+        return {
+          title:
+            input.title && input.title.trim()
+              ? input.title.trim()
+              : typeof parsed.title === "string" && parsed.title.trim()
+                ? parsed.title.trim()
+                : fallbackVal.title,
+          summary:
+            typeof parsed.summary === "string" && parsed.summary.trim()
+              ? parsed.summary.trim()
+              : fallbackVal.summary,
+          talkingPoints,
+          statutoryCitations:
+            statutoryCitations.length > 0 ? statutoryCitations.slice(0, 5) : fallbackVal.statutoryCitations,
+          supervisorPrompt:
+            typeof parsed.supervisorPrompt === "string" && parsed.supervisorPrompt.trim()
+              ? parsed.supervisorPrompt.trim()
+              : fallbackVal.supervisorPrompt,
+          fieldTakeaway:
+            typeof parsed.fieldTakeaway === "string" && parsed.fieldTakeaway.trim()
+              ? parsed.fieldTakeaway.trim()
+              : fallbackVal.fieldTakeaway,
+          quiz: fallbackVal.quiz,
+        };
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  store.sequence += 1;
+  const code = `RC-2026-${String(store.sequence).padStart(3, "0")}`;
+  const id = `rc-${topic.slice(0, 4)}-${randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
   const actor = input.createdBy?.trim() || "Nuvola Roll-Call AI Draft Engine";
   const source = input.source ?? "ai_generated";
+
+  const initialDraftPayload: BriefingDraftPayload = {
+    title: qwenResult.output.title,
+    summary: qwenResult.output.summary,
+    talkingPoints: [...qwenResult.output.talkingPoints],
+    statutoryCitations: [...qwenResult.output.statutoryCitations],
+    supervisorPrompt: qwenResult.output.supervisorPrompt,
+    fieldTakeaway: qwenResult.output.fieldTakeaway,
+    targetShifts: [...shifts],
+  };
+  const initialDraftDigest = sha256Canonical(initialDraftPayload);
 
   const briefing: RollCallBriefing = {
     id,
     code,
-    title,
+    title: initialDraftPayload.title,
     topic,
     tcoleCourseCode: blueprint.tcole,
     durationMinutes: 5,
     effectiveDate: now.slice(0, 10),
     status: "pending_approval",
-    targetShifts: shifts,
-    summary: `5-minute shift briefing covering ${focusArea} (${jurisdiction}), including supervisor talking points, statutory citations, a 60-second roll-call scenario, and a 3-question officer sign-off check.`,
-    talkingPoints: blueprint.talkingPoints(focusArea, jurisdiction),
-    statutoryCitations: citations,
-    supervisorPrompt: blueprint.supervisorPrompt(focusArea),
-    fieldTakeaway: blueprint.fieldTakeaway(focusArea),
-    quiz: blueprint.quiz(focusArea),
+    targetShifts: [...initialDraftPayload.targetShifts],
+    summary: initialDraftPayload.summary,
+    talkingPoints: [...initialDraftPayload.talkingPoints],
+    statutoryCitations: [...initialDraftPayload.statutoryCitations],
+    supervisorPrompt: initialDraftPayload.supervisorPrompt,
+    fieldTakeaway: initialDraftPayload.fieldTakeaway,
+    quiz: qwenResult.output.quiz,
     createdAt: now,
     createdBy: actor,
+    initialDraft: deepClone(initialDraftPayload),
+    initialDraftDigest,
+    citedProcedures: [...qwenResult.citedProcedures],
+    draftingModel: qwenResult.model,
     source,
     agencyId: input.agencyId ?? "agency-classen-pd",
   };
 
   store.briefings.unshift(briefing);
 
+  const receiptId = makeReceiptId("gen");
+  const receiptHash = sha256Canonical({
+    receiptId,
+    action: "briefing.generated",
+    targetId: briefing.id,
+    agencyId: briefing.agencyId,
+    initialDraftDigest,
+    actor,
+    timestamp: now,
+  });
+
   const receipt: AuditReceipt = {
-    id: makeReceiptId("gen"),
+    id: receiptId,
+    receiptHash,
     action: "briefing.generated",
     actor,
     actorRole: source === "mcp_generated" ? "nuvola_mcp_agent" : "ai_operator",
@@ -1213,10 +1557,12 @@ export function generateRollCallBriefing(input: GenerateBriefingInput): {
     summary: `Generated 5-minute ${TOPIC_LABELS[topic]} briefing and parked in Supervisor Approval Queue (status: pending_approval).`,
     timestamp: now,
     governanceStatus: "pending_human_review",
+    initialDraftDigest,
     metadata: {
       topic,
       tcole: briefing.tcoleCourseCode,
       source,
+      model: qwenResult.model,
     },
   };
   store.receipts.unshift(receipt);
@@ -1224,66 +1570,161 @@ export function generateRollCallBriefing(input: GenerateBriefingInput): {
   return { briefing, receipt };
 }
 
-export function reviewBriefing(input: {
-  briefingId: string;
-  action: "approve" | "reject";
-  reviewerName: string;
-  reviewerRole?: string;
-}): { briefing: RollCallBriefing; receipt: AuditReceipt } {
-  const store = getStore();
+export function reviewBriefing(
+  partitionKey: string,
+  input: {
+    briefingId: string;
+    action: "approve" | "reject";
+    reviewerName: string;
+    reviewerRole?: string;
+    rationale?: string;
+    editedPayload?: Record<string, unknown> | null;
+    runtime?: RuntimeContext;
+  }
+): {
+  briefing: RollCallBriefing;
+  receipt: AuditReceipt;
+  preferencePair: {
+    initialDraft: BriefingDraftPayload;
+    initialDraftDigest: string;
+    finalOutput: BriefingDraftPayload;
+    finalOutputDigest: string;
+    wasEdited: boolean;
+  };
+} {
+  const store = getStore(partitionKey);
   const briefing = store.briefings.find((b) => b.id === input.briefingId);
   if (!briefing) {
     throw new Error(`Briefing not found: ${input.briefingId}`);
   }
 
+  // Ensure initialDraft & initialDraftDigest are always preserved untouched
+  if (!briefing.initialDraft || !briefing.initialDraftDigest) {
+    const snap = extractBriefingDraftPayload(briefing);
+    briefing.initialDraft = deepClone(snap);
+    briefing.initialDraftDigest = sha256Canonical(snap);
+  }
+
+  const initialDraft = deepClone(briefing.initialDraft);
+  const initialDraftDigest = briefing.initialDraftDigest;
+
+  let finalOutput: BriefingDraftPayload;
+  if (input.editedPayload != null && typeof input.editedPayload === "object") {
+    finalOutput = normalizeEditedBriefingPayload(initialDraft, input.editedPayload);
+    // Apply approved edits onto live briefing fields while preserving initialDraft untouched
+    briefing.title = finalOutput.title;
+    briefing.summary = finalOutput.summary;
+    briefing.talkingPoints = [...finalOutput.talkingPoints];
+    briefing.statutoryCitations = [...finalOutput.statutoryCitations];
+    briefing.supervisorPrompt = finalOutput.supervisorPrompt;
+    briefing.fieldTakeaway = finalOutput.fieldTakeaway;
+    briefing.targetShifts = [...finalOutput.targetShifts];
+  } else {
+    finalOutput = extractBriefingDraftPayload(briefing);
+  }
+
+  const finalOutputDigest = sha256Canonical(finalOutput);
+  const wasEdited = input.editedPayload != null && finalOutputDigest !== initialDraftDigest;
+
+  briefing.finalOutput = deepClone(finalOutput);
+  briefing.finalOutputDigest = finalOutputDigest;
+  briefing.wasEdited = wasEdited;
+
   const now = new Date().toISOString();
   const reviewer = input.reviewerName.trim() || "Shift Supervisor";
+  const decision: "approved" | "rejected" = input.action === "approve" ? "approved" : "rejected";
+  const rationale =
+    input.rationale?.trim() ||
+    (decision === "approved"
+      ? wasEdited
+        ? "Supervisor edited and approved 5-minute roll-call briefing for patrol distribution."
+        : "Supervisor verified statutory accuracy and approved 5-minute roll-call briefing as drafted."
+      : "Supervisor rejected and archived draft roll-call briefing.");
 
-  if (input.action === "approve") {
-    const receiptId = makeReceiptId("aprv");
+  briefing.approvalRationale = rationale;
+
+  const receiptId = makeReceiptId(decision === "approved" ? "aprv" : "arch");
+  const receiptAction = decision === "approved" ? "briefing.approved" : "briefing.rejected";
+
+  const receiptHash = sha256Canonical({
+    receiptId,
+    action: receiptAction,
+    targetId: briefing.id,
+    agencyId: briefing.agencyId,
+    decision,
+    initialDraftDigest,
+    finalOutputDigest,
+    wasEdited,
+    actor: reviewer,
+    rationale,
+    timestamp: now,
+  });
+
+  if (decision === "approved") {
     briefing.status = "approved";
     briefing.approvedAt = now;
     briefing.approvedBy = reviewer;
     briefing.approvalReceiptId = receiptId;
-
-    const receipt: AuditReceipt = {
-      id: receiptId,
-      action: "briefing.approved",
-      actor: reviewer,
-      actorRole: input.reviewerRole ?? "supervisor",
-      targetId: briefing.id,
-      targetLabel: `${briefing.code} · ${briefing.title}`,
-      summary: `Approved for roll call release across ${briefing.targetShifts.length} shift(s).`,
-      timestamp: now,
-      governanceStatus: "human_approved",
-      metadata: {
-        topic: briefing.topic,
-        tcole: briefing.tcoleCourseCode,
-      },
-    };
-    store.receipts.unshift(receipt);
-    return { briefing, receipt };
+    briefing.approvalReceiptHash = receiptHash;
+  } else {
+    briefing.status = "archived";
+    briefing.approvalReceiptId = receiptId;
+    briefing.approvalReceiptHash = receiptHash;
   }
-
-  const receiptId = makeReceiptId("arch");
-  briefing.status = "archived";
 
   const receipt: AuditReceipt = {
     id: receiptId,
-    action: "briefing.rejected",
+    receiptHash,
+    action: receiptAction,
     actor: reviewer,
     actorRole: input.reviewerRole ?? "supervisor",
     targetId: briefing.id,
     targetLabel: `${briefing.code} · ${briefing.title}`,
-    summary: `Archived draft briefing — withheld from patrol roll-call distribution.`,
+    summary:
+      decision === "approved"
+        ? `Approved${wasEdited ? " (with supervisor edits)" : ""} for roll call release across ${briefing.targetShifts.length} shift(s).`
+        : "Archived draft briefing — withheld from patrol roll-call distribution.",
     timestamp: now,
     governanceStatus: "human_approved",
+    initialDraftDigest,
+    finalOutputDigest,
+    wasEdited,
     metadata: {
       topic: briefing.topic,
+      tcole: briefing.tcoleCourseCode,
+      was_edited: wasEdited,
+      decision,
     },
   };
   store.receipts.unshift(receipt);
-  return { briefing, receipt };
+
+  emitOrganismEpisode({
+    episodeKey: `${partitionKey}:briefing:${briefing.id}:${receiptId}`,
+    taskFamily: "roll_call_briefing",
+    objective: `${TOPIC_LABELS[briefing.topic]} (${briefing.tcoleCourseCode}): ${initialDraft.title}`,
+    initialDraft,
+    finalOutput,
+    wasEdited,
+    decision,
+    rationale,
+    citedProcedures: briefing.citedProcedures ?? [],
+    receiptHash,
+    mode: input.runtime?.mode ?? "sandbox",
+    forwardAuthHeader: input.runtime?.forwardAuthHeader,
+    forwardAmosIdentity: input.runtime?.forwardAmosIdentity,
+  });
+
+  return {
+    briefing,
+    receipt,
+    preferencePair: {
+      initialDraft,
+      initialDraftDigest,
+      finalOutput: deepClone(finalOutput),
+      finalOutputDigest,
+      wasEdited,
+    },
+  };
 }
 
 export interface RecordAttendanceInput {
@@ -1297,7 +1738,10 @@ export interface RecordAttendanceInput {
   agencyId?: string;
 }
 
-export function recordShiftAttendance(input: RecordAttendanceInput): {
+export function recordShiftAttendance(
+  partitionKey: string,
+  input: RecordAttendanceInput
+): {
   record: AttendanceRecord;
   receipt: AuditReceipt;
   summary: {
@@ -1314,7 +1758,7 @@ export function recordShiftAttendance(input: RecordAttendanceInput): {
     rationale: string;
   }>;
 } {
-  const store = getStore();
+  const store = getStore(partitionKey);
   const briefing = store.briefings.find((b) => b.id === input.briefingId);
   if (!briefing) {
     throw new Error(`Briefing not found: ${input.briefingId}`);
@@ -1351,6 +1795,7 @@ export function recordShiftAttendance(input: RecordAttendanceInput): {
   const now = new Date().toISOString();
   const receiptId = makeReceiptId("att");
   const recordedBy = input.recordedBy?.trim() || "Shift Supervisor";
+  const resolvedAgencyId = input.agencyId ?? briefing.agencyId;
 
   const record: AttendanceRecord = {
     id: `att-${randomUUID().slice(0, 8)}`,
@@ -1368,13 +1813,29 @@ export function recordShiftAttendance(input: RecordAttendanceInput): {
     passed,
     signedAt: now,
     recordedBy,
-    agencyId: input.agencyId ?? briefing.agencyId,
+    agencyId: resolvedAgencyId,
   };
 
   store.attendance.unshift(record);
 
+  const receiptHash = sha256Canonical({
+    receiptId,
+    action: "attendance.recorded",
+    targetId: briefing.id,
+    agencyId: resolvedAgencyId,
+    badgeNumber,
+    officerName,
+    shiftName,
+    quizScore,
+    quizTotal,
+    passed,
+    recordedBy,
+    timestamp: now,
+  });
+
   const receipt: AuditReceipt = {
     id: receiptId,
+    receiptHash,
     action: "attendance.recorded",
     actor: recordedBy,
     actorRole: "supervisor",
@@ -1410,23 +1871,38 @@ export function recordShiftAttendance(input: RecordAttendanceInput): {
   };
 }
 
-export function logMcpToolAudit(input: {
-  toolName: string;
-  actor: string;
-  pluginCallId: string;
-  summary: string;
-  targetId?: string;
-}): AuditReceipt {
-  const store = getStore();
+export function logMcpToolAudit(
+  partitionKey: string,
+  input: {
+    toolName: string;
+    actor: string;
+    pluginCallId: string;
+    summary: string;
+    targetId?: string;
+  }
+): AuditReceipt {
+  const store = getStore(partitionKey);
+  const receiptId = makeReceiptId("mcp");
+  const timestamp = new Date().toISOString();
+  const receiptHash = sha256Canonical({
+    receiptId,
+    action: "mcp.tool_called",
+    toolName: input.toolName,
+    actor: input.actor,
+    pluginCallId: input.pluginCallId,
+    targetId: input.targetId ?? input.pluginCallId,
+    timestamp,
+  });
   const receipt: AuditReceipt = {
-    id: makeReceiptId("mcp"),
+    id: receiptId,
+    receiptHash,
     action: "mcp.tool_called",
     actor: input.actor,
     actorRole: "nuvola_mcp_client",
     targetId: input.targetId ?? input.pluginCallId,
     targetLabel: `MCP · ${input.toolName}`,
     summary: input.summary,
-    timestamp: new Date().toISOString(),
+    timestamp,
     governanceStatus: "auto_logged",
     metadata: {
       tool: input.toolName,
@@ -1445,8 +1921,8 @@ function escapeCsvCell(value: string | number | boolean): string {
   return s;
 }
 
-export function exportRosterCsv(briefingId?: string | null): string {
-  const records = listAttendance(briefingId);
+export function exportRosterCsv(partitionKey: string, briefingId?: string | null): string {
+  const records = listAttendance(partitionKey, briefingId);
   const headers = [
     "Receipt ID",
     "Briefing Code",
@@ -1476,9 +1952,9 @@ export function exportRosterCsv(briefingId?: string | null): string {
   return [headers, ...rows].map((row) => row.map(escapeCsvCell).join(",")).join("\n") + "\n";
 }
 
-export function exportRosterMarkdown(briefingId?: string | null): string {
-  const records = listAttendance(briefingId);
-  const briefing = briefingId ? getBriefingById(briefingId) : undefined;
+export function exportRosterMarkdown(partitionKey: string, briefingId?: string | null): string {
+  const records = listAttendance(partitionKey, briefingId);
+  const briefing = briefingId ? getBriefingById(partitionKey, briefingId) : undefined;
   const heading = briefing
     ? `# Roll-Call Training Attendance Roster — ${briefing.code}: ${briefing.title}\n\n- **TCOLE Course Code:** ${briefing.tcoleCourseCode}\n- **Effective Date:** ${briefing.effectiveDate}\n- **Approval Receipt:** ${briefing.approvalReceiptId ?? "Pending Approval"}\n- **Total Signed Off:** ${records.length}\n`
     : `# Roll-Call Training Attendance Roster (All Briefings)\n\n- **Total Signed Off:** ${records.length}\n`;

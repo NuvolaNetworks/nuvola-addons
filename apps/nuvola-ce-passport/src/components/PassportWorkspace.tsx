@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Award,
@@ -14,6 +14,7 @@ import {
   Globe2,
   Lock,
   LogOut,
+  Pencil,
   Plus,
   Send,
   Shield,
@@ -61,7 +62,7 @@ interface StateOverviewItem {
 }
 
 interface PassportWorkspaceProps {
-  initialSessionMode: "verified_nuvola_sso" | "demo_officer_preview";
+  initialSessionMode: "authenticated" | "sandbox";
   initialSession: OfficerSessionView;
   initialState: TargetStateCode;
   initialAnalysis: ReciprocityAnalysis;
@@ -139,6 +140,34 @@ export default function PassportWorkspace({
 
   // Officer approval notes keyed by approvalId
   const [officerNotes, setOfficerNotes] = useState<Record<string, string>>({});
+  const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null);
+  const [editSummary, setEditSummary] = useState("");
+  const [editTargetAgency, setEditTargetAgency] = useState("");
+  const [editCoverSummary, setEditCoverSummary] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    async function hydrateSandboxOrSession() {
+      try {
+        const res = await fetch("/api/session", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        if (data.mode === "authenticated" || data.mode === "sandbox") {
+          setSessionMode(data.mode);
+        }
+        if (data.session) {
+          setSession(data.session);
+        }
+      } catch {
+        // Keep initial SSR snapshot if offline
+      }
+    }
+    void hydrateSandboxOrSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const activePacket =
     packets.find((p) => p.id === activePacketId) ?? packets[0] ?? null;
@@ -282,9 +311,17 @@ export default function PassportWorkspace({
     }
   }
 
+  function beginEditApproval(item: ApprovalQueueItem) {
+    setEditingApprovalId(item.id);
+    setEditSummary(item.summary);
+    setEditTargetAgency(item.targetAgency);
+    setEditCoverSummary(item.coverSummary);
+  }
+
   async function handleApprovalDecision(
     approvalId: string,
-    action: "approve" | "reject"
+    action: "approve" | "reject",
+    editedPayload?: Record<string, unknown>
   ) {
     setBusyMessage(
       action === "approve"
@@ -300,17 +337,21 @@ export default function PassportWorkspace({
           action,
           decidedBy: `${session.officerName} (Badge ${session.badgeNumber})`,
           officerNote: officerNotes[approvalId] || undefined,
+          ...(editedPayload ? { editedPayload } : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Could not record decision.");
 
+      if (editingApprovalId === approvalId) {
+        setEditingApprovalId(null);
+      }
       await refreshAll(selectedState);
       showToast(
         "ok",
         action === "approve"
-          ? `Signed & approved! Immutable receipt ${data.receipt.receiptHash} recorded.`
-          : `Revision requested. Receipt ${data.receipt.receiptHash} recorded.`
+          ? `Signed & approved! Immutable receipt ${data.receipt.receiptHash.slice(0, 24)} recorded.`
+          : `Revision requested. Receipt ${data.receipt.receiptHash.slice(0, 24)} recorded.`
       );
     } catch (err) {
       showToast(
@@ -329,20 +370,21 @@ export default function PassportWorkspace({
       const data = await res.json();
       setSessionMode(data.mode);
       setSession(data.session);
-      showToast("ok", "Returned to Preview / Demo Officer Mode.");
+      await refreshAll(selectedState);
+      showToast("ok", "Returned to Live Sandbox · Isolated Session.");
     }
   }
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
-      {/* Top Nuvola SSO / Demo Officer Banner */}
-      {sessionMode === "verified_nuvola_sso" ? (
+      {/* Top Nuvola SSO / Live Sandbox Banner */}
+      {sessionMode === "authenticated" ? (
         <div className="border-b border-emerald-500/30 bg-emerald-950/40 px-4 py-2.5">
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 px-2.5 py-0.5 font-semibold text-emerald-200">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Verified Nuvola Academy SSO
+                Nuvola SSO · Verified
               </span>
               <span className="text-slate-200 font-medium">
                 {session.officerName}
@@ -370,7 +412,7 @@ export default function PassportWorkspace({
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800 px-2.5 py-1 text-slate-300 transition cursor-pointer"
               >
                 <LogOut className="h-3 w-3" />
-                Demo Mode
+                Sandbox Mode
               </button>
             </div>
           </div>
@@ -381,10 +423,10 @@ export default function PassportWorkspace({
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/20 border border-indigo-400/40 px-2.5 py-0.5 font-semibold text-indigo-200">
                 <Sparkles className="h-3.5 w-3.5" />
-                Preview / Demo Officer Mode
+                Live Sandbox · Isolated Session
               </span>
               <span className="text-slate-200">
-                Exploring as <strong>{session.officerName}</strong> (TCOLE PID #
+                Exploring in an isolated per-session sandbox as <strong>{session.officerName}</strong> (TCOLE PID #
                 {session.tcolePid} · {session.academyName})
               </span>
             </div>
@@ -416,6 +458,15 @@ export default function PassportWorkspace({
                 <span className="rounded-md bg-slate-800 border border-slate-700 px-2 py-0.5 text-[11px] font-mono text-indigo-300">
                   nuvola-ce-passport
                 </span>
+                {sessionMode === "sandbox" ? (
+                  <span className="rounded-full bg-amber-500/15 border border-amber-400/35 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                    Live Sandbox · Isolated Session
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-emerald-500/15 border border-emerald-400/35 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                    Nuvola SSO · Verified
+                  </span>
+                )}
               </div>
               <p className="text-xs sm:text-sm text-slate-400">
                 Nuvola Academy Add-on · 10-State POST Reciprocity Crosswalk &amp;
@@ -1280,6 +1331,11 @@ export default function PassportWorkspace({
                           <span className="text-xs font-mono text-slate-400">
                             {item.packetId}
                           </span>
+                          {item.wasEdited ? (
+                            <span className="rounded bg-indigo-500/20 border border-indigo-400/30 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-200">
+                              Officer Edited
+                            </span>
+                          ) : null}
                         </div>
                         <p className="text-sm font-medium text-white mt-1.5">
                           {item.summary}
@@ -1308,7 +1364,75 @@ export default function PassportWorkspace({
                       </span>
                     </div>
 
-                    {isPending ? (
+                    {isPending && editingApprovalId === item.id ? (
+                      <div className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-slate-900/90 p-3 text-xs">
+                        <div>
+                          <label className="block text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                            Edit Filing Summary
+                          </label>
+                          <input
+                            value={editSummary}
+                            onChange={(e) => setEditSummary(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                            Edit Receiving Target Agency
+                          </label>
+                          <input
+                            value={editTargetAgency}
+                            onChange={(e) => setEditTargetAgency(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                            Edit Executive Cover Summary
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={editCoverSummary}
+                            onChange={(e) => setEditCoverSummary(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                        <input
+                          value={officerNotes[item.id] ?? ""}
+                          onChange={(e) =>
+                            setOfficerNotes((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Optional officer attestation rationale"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                        />
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleApprovalDecision(item.id, "approve", {
+                                summary: editSummary,
+                                targetAgency: editTargetAgency,
+                                coverSummary: editCoverSummary,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-white transition cursor-pointer"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Save Edits &amp; Approve Filing
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingApprovalId(null)}
+                            className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : isPending ? (
                       <div className="space-y-2.5 pt-1">
                         <input
                           value={officerNotes[item.id] ?? ""}
@@ -1331,6 +1455,14 @@ export default function PassportWorkspace({
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             Sign &amp; Approve Filing
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => beginEditApproval(item)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition cursor-pointer"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit before Approve
                           </button>
                           <button
                             type="button"

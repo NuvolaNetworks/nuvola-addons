@@ -1,46 +1,53 @@
-import { getVerifiedSessionFromCookieHeader } from "../../../lib/nuvola/token.ts";
+import {
+  handleNuvolaAuthError,
+  jsonWithNuvolaContext,
+  resolveNuvolaRequestContext,
+} from "../../../lib/nuvola/runtime.ts";
 import { DEMO_OFFICER_PROFILE } from "../../../lib/reciprocity/store.ts";
 
 export async function GET(request: Request): Promise<Response> {
-  const verified = getVerifiedSessionFromCookieHeader(
-    request.headers.get("cookie")
-  );
+  try {
+    const ctx = resolveNuvolaRequestContext(request);
+    if (ctx.mode === "authenticated" && ctx.verified) {
+      return jsonWithNuvolaContext(ctx, {
+        ok: true,
+        tenantKey: ctx.tenantKey,
+        session: {
+          memberId: ctx.verified.memberId,
+          officerName: ctx.verified.memberName,
+          memberEmail: ctx.verified.memberEmail,
+          badgeNumber: ctx.verified.badgeNumber,
+          tcolePid: ctx.verified.tcolePid,
+          agencyName: ctx.verified.agencyName,
+          homeState: ctx.verified.homeState,
+          academyName: ctx.verified.academyName,
+          academySlug: ctx.verified.academySlug,
+          scopes: ctx.verified.scopes,
+          returnUrl: ctx.verified.returnUrl,
+        },
+      });
+    }
 
-  if (verified) {
-    return Response.json({
+    return jsonWithNuvolaContext(ctx, {
       ok: true,
-      mode: "verified_nuvola_sso",
+      sandboxSessionId: ctx.sandboxSid,
       session: {
-        memberId: verified.memberId,
-        officerName: verified.memberName,
-        memberEmail: verified.memberEmail,
-        badgeNumber: verified.badgeNumber,
-        tcolePid: verified.tcolePid,
-        agencyName: verified.agencyName,
-        homeState: verified.homeState,
-        academyName: verified.academyName,
-        academySlug: verified.academySlug,
-        scopes: verified.scopes,
-        returnUrl: verified.returnUrl,
+        memberId: DEMO_OFFICER_PROFILE.memberId,
+        officerName: DEMO_OFFICER_PROFILE.officerName,
+        memberEmail: DEMO_OFFICER_PROFILE.memberEmail,
+        badgeNumber: DEMO_OFFICER_PROFILE.badgeNumber,
+        tcolePid: DEMO_OFFICER_PROFILE.tcolePid,
+        agencyName: DEMO_OFFICER_PROFILE.originatingAgency,
+        homeState: DEMO_OFFICER_PROFILE.homeState,
+        academyName: DEMO_OFFICER_PROFILE.academyName,
+        academySlug: DEMO_OFFICER_PROFILE.academySlug,
+        scopes: ["members.read", "courses.read", "compliance.read"],
+        returnUrl: "https://classen.nuvolaacademy.com/addons",
       },
     });
+  } catch (err) {
+    const authRes = handleNuvolaAuthError(err);
+    if (authRes) return authRes;
+    return Response.json({ ok: false, error: "session_failed" }, { status: 500 });
   }
-
-  return Response.json({
-    ok: true,
-    mode: "demo_officer_preview",
-    session: {
-      memberId: DEMO_OFFICER_PROFILE.memberId,
-      officerName: DEMO_OFFICER_PROFILE.officerName,
-      memberEmail: DEMO_OFFICER_PROFILE.memberEmail,
-      badgeNumber: DEMO_OFFICER_PROFILE.badgeNumber,
-      tcolePid: DEMO_OFFICER_PROFILE.tcolePid,
-      agencyName: DEMO_OFFICER_PROFILE.originatingAgency,
-      homeState: DEMO_OFFICER_PROFILE.homeState,
-      academyName: DEMO_OFFICER_PROFILE.academyName,
-      academySlug: DEMO_OFFICER_PROFILE.academySlug,
-      scopes: ["members.read", "courses.read", "compliance.read"],
-      returnUrl: "https://classen.nuvolaacademy.com/addons",
-    },
-  });
 }

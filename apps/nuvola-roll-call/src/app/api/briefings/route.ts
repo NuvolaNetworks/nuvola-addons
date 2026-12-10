@@ -1,4 +1,8 @@
-import { readSessionFromRequest } from "../../../lib/nuvola/token.ts";
+import {
+  authErrorResponse,
+  jsonWithRuntime,
+  resolveRequestRuntime,
+} from "../../../lib/nuvola/runtime.ts";
 import {
   VALID_TOPICS,
   generateRollCallBriefing,
@@ -9,29 +13,40 @@ import {
   type BriefingTopic,
 } from "../../../lib/briefings/store.ts";
 
-export async function GET(request: Request) {
-  const url = new URL(request.url);
+export async function GET(request?: Request) {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return authErrorResponse(err);
+  }
+
+  const url = request ? new URL(request.url) : new URL("http://localhost:3000/api/briefings");
   const topic = url.searchParams.get("topic");
   const status = url.searchParams.get("status");
   const search = url.searchParams.get("search");
 
-  return Response.json(
-    {
-      briefings: listBriefings({ topic, status, search }),
-      attendance: listAttendance(),
-      receipts: listReceipts(40),
-      stats: getStoreStats(),
-    },
-    { headers: { "Cache-Control": "no-store" } }
-  );
+  return jsonWithRuntime(ctx, {
+    briefings: listBriefings(ctx.partitionKey, { topic, status, search }),
+    attendance: listAttendance(ctx.partitionKey),
+    receipts: listReceipts(ctx.partitionKey, 40),
+    stats: getStoreStats(ctx.partitionKey),
+  });
 }
 
 export async function POST(request: Request) {
+  let ctx;
+  try {
+    ctx = resolveRequestRuntime(request);
+  } catch (err) {
+    return authErrorResponse(err);
+  }
+
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+    return jsonWithRuntime(ctx, { ok: false, error: "Invalid JSON body" }, 400);
   }
 
   const rawTopic = typeof body.topic === "string" ? body.topic : "legislative_update";
@@ -43,27 +58,28 @@ export async function POST(request: Request) {
         : "";
 
   if (!VALID_TOPICS.includes(rawTopic as BriefingTopic)) {
-    return Response.json(
+    return jsonWithRuntime(
+      ctx,
       { ok: false, error: `Invalid topic. Expected one of: ${VALID_TOPICS.join(", ")}` },
-      { status: 400 }
+      400
     );
   }
 
   if (!focusArea) {
-    return Response.json(
+    return jsonWithRuntime(
+      ctx,
       { ok: false, error: "focusArea is required to generate a 5-minute roll-call briefing" },
-      { status: 400 }
+      400
     );
   }
 
-  const session = readSessionFromRequest(request);
-  const createdBy =
-    session?.user_name ??
-    (typeof body.createdBy === "string" && body.createdBy.trim()
+  const createdBy = ctx.authenticated
+    ? ctx.userName
+    : typeof body.createdBy === "string" && body.createdBy.trim()
       ? body.createdBy.trim()
-      : "Sgt. Elena Morales (Demo Mode)");
+      : ctx.userName;
 
-  const { briefing, receipt } = generateRollCallBriefing({
+  const { briefing, receipt } = await generateRollCallBriefing(ctx.partitionKey, {
     topic: rawTopic as BriefingTopic,
     focusArea,
     title: typeof body.title === "string" ? body.title : undefined,
@@ -79,16 +95,19 @@ export async function POST(request: Request) {
       : undefined,
     createdBy,
     source: "ai_generated",
-    agencyId: session ? String(session.corporation_id) : "agency-classen-pd",
+    // NEVER allow query params or request body to override authenticated corporation_id
+    agencyId: ctx.authenticated ? ctx.tenantKey : ctx.partitionKey,
+    runtime: ctx,
   });
 
-  return Response.json(
+  return jsonWithRuntime(
+    ctx,
     {
       ok: true,
       briefing,
       receipt,
-      stats: getStoreStats(),
+      stats: getStoreStats(ctx.partitionKey),
     },
-    { status: 201 }
+    201
   );
 }

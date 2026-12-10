@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   Award,
@@ -10,6 +10,7 @@ import {
   Clock,
   DollarSign,
   Download,
+  Edit3,
   ExternalLink,
   FileCode2,
   FileText,
@@ -139,6 +140,37 @@ export default function InstructorStudioApp({
   const [newCitation, setNewCitation] = useState<string>("");
   const [newObjective, setNewObjective] = useState<string>("");
   const [approvalNotesById, setApprovalNotesById] = useState<Record<string, string>>({});
+  const [inlineEditingId, setInlineEditingId] = useState<string | null>(null);
+  const [inlineApprovalEdits, setInlineApprovalEdits] = useState<
+    Record<
+      string,
+      {
+        title: string;
+        outlineNotes: string;
+        objectivesText: string;
+        modules: CourseModule[];
+      }
+    >
+  >({});
+
+  useEffect(() => {
+    if (initialSession.mode === "sandbox") {
+      void fetch("/api/nuvola/session", { cache: "no-store" }).catch(() => undefined);
+    }
+  }, [initialSession.mode]);
+
+  function openInlineApprovalEditor(draft: CourseDraft) {
+    setInlineApprovalEdits((prev) => ({
+      ...prev,
+      [draft.id]: prev[draft.id] ?? {
+        title: draft.title,
+        outlineNotes: draft.outlineNotes,
+        objectivesText: draft.learningObjectives.join("\n"),
+        modules: draft.modules.map((m) => ({ ...m })),
+      },
+    }));
+    setInlineEditingId(draft.id);
+  }
 
   function notify(kind: "success" | "error", message: string) {
     setToast({ kind, message });
@@ -378,24 +410,41 @@ export default function InstructorStudioApp({
 
   async function handleApprovalDecision(
     draft: CourseDraft,
-    action: "approve_and_queue" | "request_changes"
+    action: "approve_and_queue" | "request_changes",
+    useInlineEdits = false
   ) {
     setDecidingDraftId(draft.id);
     try {
+      const editState = useInlineEdits ? inlineApprovalEdits[draft.id] : undefined;
+      const requestBody: Record<string, unknown> = {
+        id: draft.id,
+        action,
+        actorName: initialSession.instructorName,
+        notes: approvalNotesById[draft.id] ?? "",
+      };
+      if (editState) {
+        const parsedObjectives = editState.objectivesText
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        requestBody.editedPayload = {
+          title: editState.title.trim(),
+          outlineNotes: editState.outlineNotes.trim(),
+          learningObjectives: parsedObjectives,
+          modules: editState.modules,
+        };
+      }
+
       const res = await fetch("/api/drafts", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: draft.id,
-          action,
-          actorName: initialSession.instructorName,
-          notes: approvalNotesById[draft.id] ?? "",
-        }),
+        body: JSON.stringify(requestBody),
       });
       const data = (await res.json()) as {
         ok: boolean;
         draft?: CourseDraft;
         receipt?: SubmissionReceipt;
+        wasEdited?: boolean;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.draft || !data.receipt) {
@@ -404,10 +453,11 @@ export default function InstructorStudioApp({
       }
       setDrafts((prev) => prev.map((d) => (d.id === data.draft!.id ? data.draft! : d)));
       setReceipts((prev) => [data.receipt!, ...prev]);
+      setInlineEditingId((prev) => (prev === draft.id ? null : prev));
       notify(
         "success",
         action === "approve_and_queue"
-          ? `Approved & queued "${data.draft.title}" for Nuvola Review (${data.receipt.nuvolaQueueRef}).`
+          ? `Approved${data.wasEdited ? " (with SME edits · preference pair logged)" : ""} & queued "${data.draft.title}" for Nuvola Review (${data.receipt.nuvolaQueueRef}).`
           : `Returned "${data.draft.title}" to Course Studio for revisions.`
       );
     } catch {
@@ -495,13 +545,24 @@ export default function InstructorStudioApp({
               <Scale className="h-5 w-5 text-white" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-base sm:text-lg font-bold tracking-tight text-white">
                   Instructor Course Studio &amp; Demand Radar
                 </h1>
                 <span className="hidden sm:inline-flex items-center rounded-full border border-indigo-400/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
                   TCOLE / POST Ready
                 </span>
+                {initialSession.mode === "authenticated" ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    Nuvola SSO · Verified
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                    Live Sandbox · Isolated Session
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-400">
                 Nuvola Academy Add-on · Turn live patrol training demand into compliant CE courses &amp; 15% Pool revenue
@@ -1539,103 +1600,226 @@ export default function InstructorStudioApp({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-4">
-                  {pendingApprovals.map((draft) => (
-                    <div
-                      key={draft.id}
-                      className="rounded-2xl border border-amber-500/30 bg-slate-900/80 p-5 space-y-4"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
+                  {pendingApprovals.map((draft) => {
+                    const isInlineEditing = inlineEditingId === draft.id;
+                    const editState = inlineApprovalEdits[draft.id];
+                    return (
+                      <div
+                        key={draft.id}
+                        className="rounded-2xl border border-amber-500/30 bg-slate-900/80 p-5 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                                Awaiting Explicit Instructor Sign-Off
+                              </span>
+                              <span className="text-xs font-mono text-slate-400">{draft.id}</span>
+                            </div>
+                            <h4 className="mt-1.5 text-lg font-semibold text-white">
+                              {draft.title}
+                            </h4>
+                            <p className="text-xs text-slate-400">
+                              {draft.tcoleSubjectArea} · {draft.targetCeHours} CE Hours (
+                              {draft.compliance.totalModuleMinutes} mins) ·{" "}
+                              {draft.examBank.length} Exam Items · Parked by{" "}
+                              <span className="text-slate-200">
+                                {draft.parkedBy ?? draft.instructorName}
+                              </span>
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-3">
+                            <div className="text-right">
+                              <p className="text-xl font-bold text-emerald-400">
+                                {draft.compliance.overallScore}/100
+                              </p>
+                              <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                                TCOLE Score
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p className="text-base font-bold text-white">
+                                ${draft.estimatedMonthlyPoolUsd}/mo
+                              </p>
+                              <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                                Est. Pool Share
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        {isInlineEditing && editState && (
+                          <div className="rounded-xl border border-indigo-500/40 bg-slate-950/90 p-4 space-y-3">
+                            <div className="flex items-center justify-between">
+                              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                                Inline SME Edit Before Approve · Preserves (initial_draft, final_output) Pair
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => setInlineEditingId(null)}
+                                className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                              >
+                                Cancel Edit
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-[11px] text-slate-300 mb-1">
+                                  Course Title
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editState.title}
+                                  onChange={(e) =>
+                                    setInlineApprovalEdits((prev) => ({
+                                      ...prev,
+                                      [draft.id]: { ...editState, title: e.target.value },
+                                    }))
+                                  }
+                                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-slate-300 mb-1">
+                                  Syllabus Outline Notes
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editState.outlineNotes}
+                                  onChange={(e) =>
+                                    setInlineApprovalEdits((prev) => ({
+                                      ...prev,
+                                      [draft.id]: { ...editState, outlineNotes: e.target.value },
+                                    }))
+                                  }
+                                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] text-slate-300 mb-1">
+                                Measurable Learning Objectives (one per line, minimum 4 with Bloom action verbs)
+                              </label>
+                              <textarea
+                                rows={4}
+                                value={editState.objectivesText}
+                                onChange={(e) =>
+                                  setInlineApprovalEdits((prev) => ({
+                                    ...prev,
+                                    [draft.id]: {
+                                      ...editState,
+                                      objectivesText: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                              />
+                            </div>
+
+                            <div className="space-y-2">
+                              <p className="text-[11px] text-slate-300">Timed Module Titles</p>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {editState.modules.map((mod, mIdx) => (
+                                  <input
+                                    key={mod.id}
+                                    type="text"
+                                    value={mod.title}
+                                    onChange={(e) =>
+                                      setInlineApprovalEdits((prev) => ({
+                                        ...prev,
+                                        [draft.id]: {
+                                          ...editState,
+                                          modules: editState.modules.map((m, idx) =>
+                                            idx === mIdx ? { ...m, title: e.target.value } : m
+                                          ),
+                                        },
+                                      }))
+                                    }
+                                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {draft.compliance.checks.map((c) => (
+                            <div
+                              key={c.key}
+                              className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs flex items-center gap-2"
+                            >
+                              <CheckCircle2
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  c.passed ? "text-emerald-400" : "text-rose-400"
+                                }`}
+                              />
+                              <span className="truncate text-slate-200">{c.label}</span>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
+                          <input
+                            type="text"
+                            value={approvalNotesById[draft.id] ?? ""}
+                            onChange={(e) =>
+                              setApprovalNotesById((prev) => ({
+                                ...prev,
+                                [draft.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Optional SME attestation note for Nuvola curriculum reviewers..."
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                          />
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
-                              Awaiting Explicit Instructor Sign-Off
-                            </span>
-                            <span className="text-xs font-mono text-slate-400">{draft.id}</span>
+                            {!isInlineEditing && (
+                              <button
+                                type="button"
+                                onClick={() => openInlineApprovalEditor(draft)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 px-3 py-2 text-xs font-semibold text-indigo-300 transition cursor-pointer"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Edit Before Approve
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={decidingDraftId === draft.id}
+                              onClick={() =>
+                                handleApprovalDecision(
+                                  draft,
+                                  "approve_and_queue",
+                                  isInlineEditing
+                                )
+                              }
+                              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition cursor-pointer"
+                            >
+                              <CheckCircle2 className="h-4 w-4" />
+                              {decidingDraftId === draft.id
+                                ? "Signing..."
+                                : isInlineEditing
+                                  ? "Save Edits & Approve for Nuvola Review"
+                                  : "Approve & Queue for Nuvola Review"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={decidingDraftId === draft.id}
+                              onClick={() =>
+                                handleApprovalDecision(draft, "request_changes", isInlineEditing)
+                              }
+                              className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-slate-200 transition cursor-pointer"
+                            >
+                              Request Revisions
+                            </button>
                           </div>
-                          <h4 className="mt-1.5 text-lg font-semibold text-white">{draft.title}</h4>
-                          <p className="text-xs text-slate-400">
-                            {draft.tcoleSubjectArea} · {draft.targetCeHours} CE Hours (
-                            {draft.compliance.totalModuleMinutes} mins) ·{" "}
-                            {draft.examBank.length} Exam Items · Parked by{" "}
-                            <span className="text-slate-200">
-                              {draft.parkedBy ?? draft.instructorName}
-                            </span>
-                          </p>
-                        </div>
-
-                        <div className="flex items-center gap-3">
-                          <div className="text-right">
-                            <p className="text-xl font-bold text-emerald-400">
-                              {draft.compliance.overallScore}/100
-                            </p>
-                            <p className="text-[10px] uppercase tracking-wider text-slate-400">
-                              TCOLE Score
-                            </p>
-                          </div>
-                          <div className="text-right">
-                            <p className="text-base font-bold text-white">
-                              ${draft.estimatedMonthlyPoolUsd}/mo
-                            </p>
-                            <p className="text-[10px] uppercase tracking-wider text-slate-400">
-                              Est. Pool Share
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        {draft.compliance.checks.map((c) => (
-                          <div
-                            key={c.key}
-                            className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs flex items-center gap-2"
-                          >
-                            <CheckCircle2
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                c.passed ? "text-emerald-400" : "text-rose-400"
-                              }`}
-                            />
-                            <span className="truncate text-slate-200">{c.label}</span>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
-                        <input
-                          type="text"
-                          value={approvalNotesById[draft.id] ?? ""}
-                          onChange={(e) =>
-                            setApprovalNotesById((prev) => ({
-                              ...prev,
-                              [draft.id]: e.target.value,
-                            }))
-                          }
-                          placeholder="Optional SME attestation note for Nuvola curriculum reviewers..."
-                          className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
-                        />
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={decidingDraftId === draft.id}
-                            onClick={() => handleApprovalDecision(draft, "approve_and_queue")}
-                            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition cursor-pointer"
-                          >
-                            <CheckCircle2 className="h-4 w-4" />
-                            {decidingDraftId === draft.id
-                              ? "Signing..."
-                              : "Approve & Queue for Nuvola Review"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={decidingDraftId === draft.id}
-                            onClick={() => handleApprovalDecision(draft, "request_changes")}
-                            className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-slate-200 transition cursor-pointer"
-                          >
-                            Request Revisions
-                          </button>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1676,8 +1860,13 @@ export default function InstructorStudioApp({
                             {receipt.nuvolaQueueRef}
                           </span>
                           <span className="font-mono text-[11px] text-slate-500">
-                            sha256:{receipt.receiptHash}
+                            sha256:{receipt.receiptHash.slice(0, 16)}…
                           </span>
+                          {receipt.wasEdited && (
+                            <span className="rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                              SME Edited · Preference Pair
+                            </span>
+                          )}
                         </div>
 
                         <h4 className="text-sm font-semibold text-white">{receipt.draftTitle}</h4>

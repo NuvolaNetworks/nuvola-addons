@@ -14,14 +14,18 @@ export interface NuvolaLaunchClaims {
   plugin_slug: string;
   corporation_id: string | number;
   corporation_name: string;
+  academy_id?: string | number;
+  agency_id?: string | number;
   user_id: string | number;
   user_name: string;
   user_email: string;
   membership: string;
   access_source: string;
   granted_scopes: string[];
+  scopes?: string[];
   iat: number;
   exp: number;
+  [key: string]: unknown;
 }
 
 export interface NuvolaCallClaims {
@@ -30,11 +34,17 @@ export interface NuvolaCallClaims {
   plugin_listing_id: string | number;
   plugin_slug: string;
   corporation_id: string | number;
+  academy_id?: string | number;
+  agency_id?: string | number;
   user_id: string | number;
+  user_name?: string;
+  corporation_name?: string;
   membership: string;
   granted_scopes: string[];
+  scopes?: string[];
   iat: number;
   exp: number;
+  [key: string]: unknown;
 }
 
 export interface NuvolaSessionClaims {
@@ -44,6 +54,8 @@ export interface NuvolaSessionClaims {
   plugin_slug: string;
   corporation_id: string | number;
   corporation_name: string;
+  academy_id?: string | number;
+  agency_id?: string | number;
   user_id: string | number;
   user_name: string;
   user_email: string;
@@ -52,6 +64,7 @@ export interface NuvolaSessionClaims {
   granted_scopes: string[];
   iat: number;
   exp: number;
+  [key: string]: unknown;
 }
 
 export class NuvolaAuthError extends Error {
@@ -92,6 +105,26 @@ function base64UrlDecodeJson<T>(segment: string): T {
     if (err instanceof NuvolaAuthError) throw err;
     throw new NuvolaAuthError("Invalid JSON in JWT segment", 401, "INVALID_TOKEN_JSON");
   }
+}
+
+function normalizeScopesClaim(claims: Record<string, unknown>): string[] {
+  const raw = claims.granted_scopes ?? claims.scopes ?? claims.scope;
+  if (Array.isArray(raw) && raw.every((s) => typeof s === "string")) {
+    return raw.map((s) => s.trim()).filter(Boolean);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    return raw
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  throw new NuvolaAuthError("Missing or malformed granted_scopes claim", 401, "INVALID_SCOPES");
+}
+
+export function extractTenantIdClaim(claims: Record<string, unknown>): string {
+  const raw = claims.corporation_id || claims.academy_id || claims.agency_id;
+  if (raw === undefined || raw === null) return "";
+  return String(raw).trim();
 }
 
 export function getNuvolaSigningSecret(explicitSecret?: string): string {
@@ -167,34 +200,58 @@ export function verifyHs256Jwt<T extends { purpose: string; iat: number; exp: nu
     throw new NuvolaAuthError("Nuvola token has expired", 401, "TOKEN_EXPIRED");
   }
 
-  if (typeof claims.iat !== "number" || !Number.isFinite(claims.iat)) {
-    throw new NuvolaAuthError("Missing or invalid iat claim", 401, "INVALID_IAT");
-  }
-  if (claims.iat > nowSec + CLOCK_SKEW_SECONDS) {
+  const iat = typeof claims.iat === "number" && Number.isFinite(claims.iat) ? claims.iat : nowSec;
+  if (iat > nowSec + CLOCK_SKEW_SECONDS) {
     throw new NuvolaAuthError("Nuvola token issued in the future", 401, "INVALID_IAT_FUTURE");
   }
 
-  if (!Array.isArray(claims.granted_scopes) || !claims.granted_scopes.every((s) => typeof s === "string")) {
-    throw new NuvolaAuthError("Missing or malformed granted_scopes claim", 401, "INVALID_SCOPES");
-  }
+  const grantedScopes = normalizeScopesClaim(claims);
+  claims.iat = iat;
+  claims.granted_scopes = grantedScopes;
 
   return claims as unknown as T;
 }
 
 export function verifyNuvolaLaunchToken(token: string, secret?: string, nowSec?: number): NuvolaLaunchClaims {
   const claims = verifyHs256Jwt<NuvolaLaunchClaims>(token, NUVOLA_LAUNCH_PURPOSE, secret, nowSec);
-  if (!claims.jti || !claims.user_id || !claims.corporation_id || !claims.plugin_slug) {
+  const tenantId = extractTenantIdClaim(claims);
+  const userId = claims.user_id ?? claims.sub ?? claims.member_id;
+  if (!tenantId || !userId) {
     throw new NuvolaAuthError("Launch token missing required identity claims", 401, "INCOMPLETE_LAUNCH_CLAIMS");
   }
-  return claims;
+  return {
+    ...claims,
+    jti: String(claims.jti || randomUUID()),
+    plugin_listing_id: claims.plugin_listing_id ?? PLUGIN_SLUG,
+    plugin_slug: String(claims.plugin_slug || PLUGIN_SLUG),
+    corporation_id: claims.corporation_id ?? tenantId,
+    corporation_name: String(
+      claims.corporation_name || claims.academy_name || claims.agency_name || `Agency ${tenantId}`
+    ),
+    user_id: userId as string | number,
+    user_name: String(claims.user_name || claims.member_name || "Nuvola Academy Officer"),
+    user_email: String(claims.user_email || claims.member_email || "officer@nuvolaacademy.com"),
+    membership: String(claims.membership || "member_monthly"),
+    access_source: String(claims.access_source || "nuvola_addons"),
+  };
 }
 
 export function verifyNuvolaCallToken(token: string, secret?: string, nowSec?: number): NuvolaCallClaims {
   const claims = verifyHs256Jwt<NuvolaCallClaims>(token, NUVOLA_CALL_PURPOSE, secret, nowSec);
-  if (!claims.plugin_call_id || !claims.user_id || !claims.corporation_id || !claims.plugin_slug) {
-    throw new NuvolaAuthError("Call token missing required call claims", 401, "INCOMPLETE_CALL_CLAIMS");
+  const tenantId = extractTenantIdClaim(claims);
+  const userId = claims.user_id ?? claims.sub ?? claims.member_id ?? `${tenantId}:agent`;
+  if (!tenantId) {
+    throw new NuvolaAuthError("Call token missing required tenant claims", 401, "INCOMPLETE_CALL_CLAIMS");
   }
-  return claims;
+  return {
+    ...claims,
+    plugin_call_id: String(claims.plugin_call_id || claims.jti || "call-default"),
+    plugin_listing_id: claims.plugin_listing_id ?? PLUGIN_SLUG,
+    plugin_slug: String(claims.plugin_slug || PLUGIN_SLUG),
+    corporation_id: claims.corporation_id ?? tenantId,
+    user_id: userId as string | number,
+    membership: String(claims.membership || "agency"),
+  };
 }
 
 export function signNuvolaSessionToken(
@@ -204,13 +261,16 @@ export function signNuvolaSessionToken(
   nowSec = Math.floor(Date.now() / 1000)
 ): string {
   const resolvedSecret = getNuvolaSigningSecret(secret);
+  const tenantId = extractTenantIdClaim(launchClaims);
   const sessionPayload: NuvolaSessionClaims = {
     purpose: NUVOLA_SESSION_PURPOSE,
     jti: randomUUID(),
-    plugin_listing_id: launchClaims.plugin_listing_id,
+    plugin_listing_id: launchClaims.plugin_listing_id ?? PLUGIN_SLUG,
     plugin_slug: launchClaims.plugin_slug || PLUGIN_SLUG,
-    corporation_id: launchClaims.corporation_id,
-    corporation_name: launchClaims.corporation_name,
+    corporation_id: launchClaims.corporation_id ?? tenantId,
+    corporation_name: launchClaims.corporation_name || `Agency ${tenantId}`,
+    ...(launchClaims.academy_id !== undefined ? { academy_id: launchClaims.academy_id } : {}),
+    ...(launchClaims.agency_id !== undefined ? { agency_id: launchClaims.agency_id } : {}),
     user_id: launchClaims.user_id,
     user_name: launchClaims.user_name,
     user_email: launchClaims.user_email,
@@ -225,10 +285,16 @@ export function signNuvolaSessionToken(
 
 export function verifyNuvolaSessionToken(token: string, secret?: string, nowSec?: number): NuvolaSessionClaims {
   const claims = verifyHs256Jwt<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, secret, nowSec);
-  if (!claims.user_id || !claims.corporation_id) {
+  const tenantId = extractTenantIdClaim(claims);
+  const userId = claims.user_id ?? claims.sub ?? claims.member_id;
+  if (!userId || !tenantId) {
     throw new NuvolaAuthError("Session token missing officer identity claims", 401, "INCOMPLETE_SESSION_CLAIMS");
   }
-  return claims;
+  return {
+    ...claims,
+    corporation_id: claims.corporation_id ?? tenantId,
+    user_id: userId as string | number,
+  };
 }
 
 export function hasScopes(granted: readonly string[], required: readonly string[]): boolean {
@@ -254,7 +320,7 @@ export function parseCookieHeader(cookieHeader: string | null, name: string): st
 
 export function extractBearerToken(authorizationHeader: string | null): string | null {
   if (!authorizationHeader) return null;
-  const match = authorizationHeader.match(/^Bearer\s+(.+)$/i);
+  const match = authorizationHeader.trim().match(/^Bearer\s+(.+)$/i);
   return match ? match[1].trim() : null;
 }
 

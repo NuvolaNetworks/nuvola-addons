@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Shield,
   ShieldCheck,
@@ -16,10 +16,10 @@ import {
   AlertTriangle,
   Sparkles,
   ScrollText,
-  Building2,
   Lock,
   Check,
   Loader2,
+  Pencil,
 } from "lucide-react";
 import {
   MANDATED_COURSE_CATALOG,
@@ -42,17 +42,9 @@ interface SessionBadgeInfo {
   scopes: string[];
 }
 
-interface SeedAgencyOption {
-  id: string;
-  name: string;
-  tcoleAgencyNumber: string;
-  cityState: string;
-}
-
 interface AuditPackDashboardProps {
-  initialMode: "verified_sso" | "demo";
+  initialMode: "authenticated" | "sandbox";
   initialSession: SessionBadgeInfo | null;
-  initialAgencies: SeedAgencyOption[];
   initialSummary: AgencyComplianceSummary;
   initialNudges: OfficerNudge[];
   initialReceipts: AuditReceipt[];
@@ -61,15 +53,12 @@ interface AuditPackDashboardProps {
 export function AuditPackDashboard({
   initialMode,
   initialSession,
-  initialAgencies,
   initialSummary,
   initialNudges,
   initialReceipts,
 }: AuditPackDashboardProps) {
-  const [mode] = useState(initialMode);
+  const [mode, setMode] = useState<"authenticated" | "sandbox">(initialMode);
   const [session] = useState(initialSession);
-  const [agencies] = useState(initialAgencies);
-  const [selectedAgencyId, setSelectedAgencyId] = useState(initialSummary.agency.id);
   const [summary, setSummary] = useState<AgencyComplianceSummary>(initialSummary);
   const [nudges, setNudges] = useState<OfficerNudge[]>(initialNudges);
   const [receipts, setReceipts] = useState<AuditReceipt[]>(initialReceipts);
@@ -94,6 +83,38 @@ export function AuditPackDashboard({
   const [toast, setToast] = useState<{ kind: "success" | "info" | "error"; text: string } | null>(
     null
   );
+  const [editingNudgeId, setEditingNudgeId] = useState<string | null>(null);
+  const [editSubject, setEditSubject] = useState("");
+  const [editBody, setEditBody] = useState("");
+  const [editRationale, setEditRationale] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    async function hydrateSessionPartition() {
+      try {
+        const res = await fetch("/api/audit/overview", { cache: "no-store" });
+        const data = (await res.json()) as {
+          ok: boolean;
+          mode?: "authenticated" | "sandbox";
+          summary?: AgencyComplianceSummary;
+          nudges?: OfficerNudge[];
+          receipts?: AuditReceipt[];
+        };
+        if (!cancelled && res.ok && data.ok && data.summary) {
+          if (data.mode) setMode(data.mode);
+          setSummary(data.summary);
+          setNudges(data.nudges ?? []);
+          setReceipts(data.receipts ?? []);
+        }
+      } catch {
+        // Keep initial SSR snapshot if offline
+      }
+    }
+    void hydrateSessionPartition();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   function showToast(kind: "success" | "info" | "error", text: string) {
     setToast({ kind, text });
@@ -102,18 +123,19 @@ export function AuditPackDashboard({
     }, 4500);
   }
 
-  async function refreshAgency(agencyId: string) {
+  async function refreshAgency() {
     setBusyId("switch-agency");
     try {
-      const res = await fetch(`/api/audit/overview?agencyId=${encodeURIComponent(agencyId)}`);
+      const res = await fetch("/api/audit/overview", { cache: "no-store" });
       const data = (await res.json()) as {
         ok: boolean;
+        mode?: "authenticated" | "sandbox";
         summary: AgencyComplianceSummary;
         nudges: OfficerNudge[];
         receipts: AuditReceipt[];
       };
       if (data.ok) {
-        setSelectedAgencyId(data.summary.agency.id);
+        if (data.mode) setMode(data.mode);
         setSummary(data.summary);
         setNudges(data.nudges);
         setReceipts(data.receipts);
@@ -132,7 +154,7 @@ export function AuditPackDashboard({
       const res = await fetch("/api/audit/binder", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agencyId: selectedAgencyId }),
+        body: JSON.stringify({}),
       });
       const data = (await res.json()) as {
         ok: boolean;
@@ -163,7 +185,6 @@ export function AuditPackDashboard({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          agencyId: selectedAgencyId,
           officerId: officer.id,
           customNote: note,
         }),
@@ -204,13 +225,29 @@ export function AuditPackDashboard({
     }
   }
 
-  async function handleNudgeDecision(nudgeId: string, action: "approve" | "reject") {
+  function beginEditNudge(nudge: OfficerNudge) {
+    setEditingNudgeId(nudge.id);
+    setEditSubject(nudge.subject);
+    setEditBody(nudge.body);
+    setEditRationale("");
+    setExpandedNudgeId(nudge.id);
+  }
+
+  async function handleNudgeDecision(
+    nudgeId: string,
+    action: "approve" | "reject",
+    options?: { editedPayload?: Record<string, unknown>; rationale?: string }
+  ) {
     setBusyId(`nudge-${nudgeId}`);
     try {
       const res = await fetch(`/api/audit/nudges/${encodeURIComponent(nudgeId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({
+          action,
+          ...(options?.editedPayload ? { editedPayload: options.editedPayload } : {}),
+          ...(options?.rationale ? { rationale: options.rationale } : {}),
+        }),
       });
       const data = (await res.json()) as {
         ok: boolean;
@@ -220,6 +257,9 @@ export function AuditPackDashboard({
       };
       if (res.ok && data.ok && data.nudge) {
         setNudges((prev) => prev.map((n) => (n.id === nudgeId ? data.nudge! : n)));
+        if (editingNudgeId === nudgeId) {
+          setEditingNudgeId(null);
+        }
         if (data.receipt) {
           setReceipts((prev) => [data.receipt!, ...prev]);
         }
@@ -255,7 +295,6 @@ export function AuditPackDashboard({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          agencyId: selectedAgencyId,
           courseKey,
         }),
       });
@@ -265,7 +304,7 @@ export function AuditPackDashboard({
         error?: string;
       };
       if (res.ok && data.ok) {
-        await refreshAgency(selectedAgencyId);
+        await refreshAgency();
         const courseDef = MANDATED_COURSE_CATALOG.find((c) => c.key === courseKey);
         showToast(
           "success",
@@ -311,11 +350,11 @@ export function AuditPackDashboard({
       {/* Top Nuvola Context Banner */}
       <div className="no-print border-b border-slate-800/90 bg-slate-900/80">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-          {mode === "verified_sso" && session ? (
+          {mode === "authenticated" && session ? (
             <div className="flex flex-wrap items-center gap-2.5 text-xs">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-300 ring-1 ring-emerald-500/30">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Verified Nuvola Academy SSO
+                Nuvola SSO · Verified
               </span>
               <span className="text-slate-300">
                 <strong className="text-white">{session.agency_name}</strong> · {session.user_name} (
@@ -329,33 +368,15 @@ export function AuditPackDashboard({
             <div className="flex flex-wrap items-center gap-2.5 text-xs">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 ring-1 ring-amber-500/30">
                 <Sparkles className="h-3.5 w-3.5" />
-                Preview / Demo Agency Mode
+                Live Sandbox · Isolated Session
               </span>
               <span className="text-slate-300">
-                Exploring pre-seeded Texas TCOLE rosters. Launch from Nuvola Academy for live agency SSO.
+                Exploring in an isolated per-session sandbox seeded with Texas TCOLE roster data. Launch from Nuvola Academy for live agency SSO.
               </span>
             </div>
           )}
 
           <div className="flex items-center gap-2.5">
-            {mode === "demo" && agencies.length > 0 && (
-              <div className="flex items-center gap-1.5">
-                <Building2 className="h-3.5 w-3.5 text-slate-400" />
-                <select
-                  aria-label="Select demo agency"
-                  value={selectedAgencyId}
-                  onChange={(e) => void refreshAgency(e.target.value)}
-                  disabled={busyId === "switch-agency"}
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-200 focus:border-indigo-500 focus:outline-none"
-                >
-                  {agencies.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.tcoleAgencyNumber})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
             <a
               href="https://classen.nuvolaacademy.com/addons"
               target="_blank"
@@ -384,6 +405,15 @@ export function AuditPackDashboard({
                 <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-300 ring-1 ring-slate-700">
                   {summary.agency.tcoleAgencyNumber}
                 </span>
+                {mode === "sandbox" ? (
+                  <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 ring-1 ring-amber-500/30">
+                    Live Sandbox · Isolated Session
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
+                    Nuvola SSO · Verified
+                  </span>
+                )}
               </div>
               <p className="mt-1 text-sm text-slate-400">
                 <strong className="text-slate-200">{summary.agency.name}</strong> ·{" "}
@@ -831,6 +861,11 @@ export function AuditPackDashboard({
                             >
                               {nudge.source === "mcp" ? "MCP Agent Draft" : "Coordinator Draft"}
                             </span>
+                            {nudge.wasEdited && (
+                              <span className="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold text-indigo-300 ring-1 ring-indigo-500/35">
+                                Coordinator Edited
+                              </span>
+                            )}
                           </div>
                           <p className="mt-1 text-xs font-medium text-indigo-200">{nudge.subject}</p>
                           <p className="mt-0.5 text-[11px] text-slate-500">
@@ -855,22 +890,89 @@ export function AuditPackDashboard({
                         </span>
                       </div>
 
-                      <div className="mt-3">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedNudgeId(isExpanded ? null : nudge.id)}
-                          className="text-xs font-medium text-indigo-400 hover:text-indigo-300"
-                        >
-                          {isExpanded ? "Hide email body" : "Inspect drafted email body"}
-                        </button>
-                        {isExpanded && (
-                          <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-900 p-3 font-sans text-xs leading-relaxed text-slate-300">
-                            {nudge.body}
-                          </pre>
-                        )}
-                      </div>
+                      {editingNudgeId === nudge.id && nudge.status === "pending_approval" ? (
+                        <div className="mt-3 space-y-2.5 rounded-xl border border-indigo-500/30 bg-slate-900/90 p-3">
+                          <div>
+                            <label className="block text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                              Edit Email Subject
+                            </label>
+                            <input
+                              type="text"
+                              value={editSubject}
+                              onChange={(e) => setEditSubject(e.target.value)}
+                              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                              Edit Email Body
+                            </label>
+                            <textarea
+                              rows={6}
+                              value={editBody}
+                              onChange={(e) => setEditBody(e.target.value)}
+                              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-white focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                              Coordinator Rationale (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={editRationale}
+                              onChange={(e) => setEditRationale(e.target.value)}
+                              placeholder="Note why subject/body was refined before dispatch"
+                              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                void handleNudgeDecision(nudge.id, "approve", {
+                                  editedPayload: { subject: editSubject, body: editBody },
+                                  rationale: editRationale,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Send className="h-3.5 w-3.5" />
+                              )}
+                              Save Edits &amp; Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setEditingNudgeId(null)}
+                              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="mt-3">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedNudgeId(isExpanded ? null : nudge.id)}
+                            className="text-xs font-medium text-indigo-400 hover:text-indigo-300"
+                          >
+                            {isExpanded ? "Hide email body" : "Inspect drafted email body"}
+                          </button>
+                          {isExpanded && (
+                            <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-900 p-3 font-sans text-xs leading-relaxed text-slate-300">
+                              {nudge.body}
+                            </pre>
+                          )}
+                        </div>
+                      )}
 
-                      {nudge.status === "pending_approval" ? (
+                      {nudge.status === "pending_approval" && editingNudgeId !== nudge.id ? (
                         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
                           <button
                             type="button"
@@ -888,6 +990,15 @@ export function AuditPackDashboard({
                           <button
                             type="button"
                             disabled={isBusy}
+                            onClick={() => beginEditNudge(nudge)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-60"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit before Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
                             onClick={() => void handleNudgeDecision(nudge.id, "reject")}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:opacity-60"
                           >
@@ -895,7 +1006,7 @@ export function AuditPackDashboard({
                             Dismiss
                           </button>
                         </div>
-                      ) : (
+                      ) : nudge.status !== "pending_approval" ? (
                         <div className="mt-3 border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
                           {nudge.status === "approved_sent" ? (
                             <span>
@@ -909,7 +1020,7 @@ export function AuditPackDashboard({
                             </span>
                           )}
                         </div>
-                      )}
+                      ) : null}
                     </div>
                   );
                 })

@@ -81,6 +81,18 @@ export type DraftStatus =
   | "queued_for_nuvola_review"
   | "changes_requested";
 
+export interface CourseDraftPayload {
+  title: string;
+  tcoleSubjectArea: string;
+  targetCeHours: number;
+  targetAudience: string;
+  outlineNotes: string;
+  statutoryReferences: string[];
+  learningObjectives: string[];
+  modules: CourseModule[];
+  examBank: ExamQuestion[];
+}
+
 export interface CourseDraft {
   id: string;
   slug: string;
@@ -110,6 +122,13 @@ export interface CourseDraft {
   approvedBy?: string;
   approvalReceiptId?: string;
   reviewNotes?: string;
+  initialDraft?: CourseDraftPayload;
+  initialDraftDigest?: string;
+  finalOutput?: CourseDraftPayload;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
+  citedProcedures?: string[];
+  draftingModel?: string;
 }
 
 export interface SubmissionReceipt {
@@ -128,6 +147,9 @@ export interface SubmissionReceipt {
   status: "queued_for_nuvola_review" | "changes_requested";
   notes: string;
   createdAt: string;
+  initialDraftDigest?: string;
+  finalOutputDigest?: string;
+  wasEdited?: boolean;
   packageSummary: {
     moduleCount: number;
     totalMinutes: number;
@@ -139,7 +161,7 @@ export interface SubmissionReceipt {
 
 export interface StudioSessionView {
   authenticated: boolean;
-  mode: "nuvola_sso" | "demo_preview";
+  mode: "authenticated" | "sandbox";
   academyId: string;
   academyName: string;
   agencyName: string;

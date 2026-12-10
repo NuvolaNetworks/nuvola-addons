@@ -15,6 +15,7 @@ function exchangeTokenToResponse(token: string, request: Request, preferJson: bo
       return Response.json(
         {
           ok: true,
+          mode: "authenticated",
           redirect_to: "/",
           supervisor: {
             user_id: claims.user_id,

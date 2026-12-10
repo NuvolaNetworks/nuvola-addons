@@ -1,11 +1,23 @@
-import { createHash } from "node:crypto";
-import { buildFilingPacketDraft, evaluateReciprocity } from "./engine.ts";
+import {
+  buildDeterministicCoverSummary,
+  buildFilingPacketDraft,
+  buildPacketMarkdown,
+  evaluateReciprocity,
+} from "./engine.ts";
+import {
+  PartitionedAddonStore,
+  generateWithAmosQwen,
+  resolvePreferencePair,
+  sha256Canonical,
+  type NuvolaRuntimeMode,
+} from "../nuvola/runtime.ts";
 import type {
   ApprovalQueueItem,
   ApprovalRouteId,
   CompletedCertificate,
   FilingPacket,
   ImmutableReceipt,
+  PacketApprovalDraftPayload,
   TargetStateCode,
 } from "./types.ts";
 
@@ -33,7 +45,7 @@ export const DEMO_OFFICER_PROFILE: DemoOfficerProfile = {
   academySlug: "classen",
 };
 
-interface PassportStoreState {
+export interface PassportStoreState {
   certificates: CompletedCertificate[];
   packets: FilingPacket[];
   approvals: ApprovalQueueItem[];
@@ -41,9 +53,28 @@ interface PassportStoreState {
   seq: number;
 }
 
-function makeReceiptHash(seed: string): string {
-  const digest = createHash("sha256").update(seed).digest("hex").slice(0, 24);
-  return `rcpt_${digest}`;
+function makeCanonicalReceipt(payload: Record<string, unknown>): {
+  sha256: string;
+  receiptHash: string;
+} {
+  const sha256 = sha256Canonical(payload);
+  return {
+    sha256,
+    receiptHash: `rcpt_${sha256}`,
+  };
+}
+
+function buildPacketDraftPayload(packet: FilingPacket, summary: string): PacketApprovalDraftPayload {
+  return {
+    targetState: packet.targetState,
+    targetAgency: packet.targetAgency,
+    approvalRoute: packet.approvalRoute,
+    pricingTier: packet.pricingTier,
+    summary,
+    destination: packet.submissionEmail,
+    hoursClaimed: packet.transferableHours + packet.conditionalHours,
+    coverSummary: packet.coverSummary,
+  };
 }
 
 function createSeededState(): PassportStoreState {
@@ -62,7 +93,8 @@ function createSeededState(): PassportStoreState {
       topicTags: ["crisis-intervention", "mental-health", "de-escalation"],
       syllabusSummary:
         "8-hour behavioral health crisis response, verbal de-escalation, suicide intervention, and legal detention protocols.",
-      instructorCredentials: "Sgt. Elena Morales, Master Peace Officer & IADLEST Certified Instructor",
+      instructorCredentials:
+        "Sgt. Elena Morales, Master Peace Officer & IADLEST Certified Instructor",
     },
     {
       id: "cert-tcole-2107",
@@ -160,7 +192,6 @@ function createSeededState(): PassportStoreState {
     },
   ];
 
-  // Seed 2 realistic packets: MO (queued awaiting officer approval) and OK (already officer-approved & submitted)
   const moAnalysis = evaluateReciprocity(certificates, "MO");
   const moPacket = buildFilingPacketDraft({
     id: "pkt-mo-2026-001",
@@ -177,31 +208,54 @@ function createSeededState(): PassportStoreState {
     pricingTier: "$9/mo member",
     analysis: moAnalysis,
   });
+  const moSummary = `Submit ${moPacket.transferableHours + moPacket.conditionalHours}h CLEE reciprocity packet (${moPacket.approvalRouteLabel}) to Missouri POST.`;
+  const moDraft = buildPacketDraftPayload(moPacket, moSummary);
+  const moDigest = sha256Canonical(moDraft);
+  moPacket.initialDraft = structuredClone(moDraft);
+  moPacket.initialDraftDigest = moDigest;
 
   const okAnalysis = evaluateReciprocity(certificates, "OK");
   const okReceiptId = "rcpt-seed-ok-002";
-  const okReceiptHash = makeReceiptHash(
-    "pkt-ok-2026-002|OK|officer_approved_filing|2026-12-04T19:42:00Z"
-  );
+  const okPacketBase = buildFilingPacketDraft({
+    id: "pkt-ok-2026-002",
+    approvalQueueId: "apr-ok-002",
+    nowIso: "2026-12-04T18:15:00Z",
+    memberId: DEMO_OFFICER_PROFILE.memberId,
+    officerName: DEMO_OFFICER_PROFILE.officerName,
+    badgeNumber: DEMO_OFFICER_PROFILE.badgeNumber,
+    tcolePid: DEMO_OFFICER_PROFILE.tcolePid,
+    homeState: DEMO_OFFICER_PROFILE.homeState,
+    originatingAgency: DEMO_OFFICER_PROFILE.originatingAgency,
+    targetAgency: "Tulsa Police Department (OK) — Dual-State Commission",
+    targetState: "OK",
+    pricingTier: "$29 one-time filing packet",
+    analysis: okAnalysis,
+  });
+  const okSummary = `Submit ${okPacketBase.transferableHours + okPacketBase.conditionalHours}h CLEET out-of-state CE packet to Oklahoma CLEET.`;
+  const okDraft = buildPacketDraftPayload(okPacketBase, okSummary);
+  const okDigest = sha256Canonical(okDraft);
+  const okCanonicalReceipt = makeCanonicalReceipt({
+    app_slug: "nuvola-ce-passport",
+    packetId: "pkt-ok-2026-002",
+    targetState: "OK",
+    eventType: "officer_approved_filing",
+    initialDraftDigest: okDigest,
+    finalOutputDigest: okDigest,
+    wasEdited: false,
+    timestamp: "2026-12-04T19:42:00Z",
+  });
+
   const okPacket: FilingPacket = {
-    ...buildFilingPacketDraft({
-      id: "pkt-ok-2026-002",
-      approvalQueueId: "apr-ok-002",
-      nowIso: "2026-12-04T18:15:00Z",
-      memberId: DEMO_OFFICER_PROFILE.memberId,
-      officerName: DEMO_OFFICER_PROFILE.officerName,
-      badgeNumber: DEMO_OFFICER_PROFILE.badgeNumber,
-      tcolePid: DEMO_OFFICER_PROFILE.tcolePid,
-      homeState: DEMO_OFFICER_PROFILE.homeState,
-      originatingAgency: DEMO_OFFICER_PROFILE.originatingAgency,
-      targetAgency: "Tulsa Police Department (OK) — Dual-State Commission",
-      targetState: "OK",
-      pricingTier: "$29 one-time filing packet",
-      analysis: okAnalysis,
-    }),
+    ...okPacketBase,
     status: "submitted",
     updatedAt: "2026-12-04T19:42:00Z",
     receiptId: okReceiptId,
+    initialDraft: structuredClone(okDraft),
+    initialDraftDigest: okDigest,
+    finalApproved: structuredClone(okDraft),
+    finalOutput: structuredClone(okDraft),
+    finalOutputDigest: okDigest,
+    wasEdited: false,
   };
 
   const approvals: ApprovalQueueItem[] = [
@@ -209,31 +263,57 @@ function createSeededState(): PassportStoreState {
       id: "apr-mo-001",
       packetId: moPacket.id,
       targetState: "MO",
+      targetAgency: moPacket.targetAgency,
       postAuthority: moPacket.postAuthority,
       officerName: moPacket.officerName,
-      summary: `Submit ${moPacket.transferableHours + moPacket.conditionalHours}h CLEE reciprocity packet (${moPacket.approvalRouteLabel}) to Missouri POST.`,
+      summary: moSummary,
+      coverSummary: moPacket.coverSummary,
       destination: moPacket.submissionEmail,
       hoursClaimed: moPacket.transferableHours + moPacket.conditionalHours,
       status: "pending_officer_signoff",
       createdAt: moPacket.createdAt,
+      initialDraft: structuredClone(moDraft),
+      initialDraftDigest: moDigest,
+      citedProcedures: [],
+      draftSource: "deterministic_fallback",
     },
     {
       id: "apr-ok-002",
       packetId: okPacket.id,
       targetState: "OK",
+      targetAgency: okPacket.targetAgency,
       postAuthority: okPacket.postAuthority,
       officerName: okPacket.officerName,
-      summary: `Submit ${okPacket.transferableHours + okPacket.conditionalHours}h CLEET out-of-state CE packet to Oklahoma CLEET.`,
+      summary: okSummary,
+      coverSummary: okPacket.coverSummary,
       destination: okPacket.submissionEmail,
       hoursClaimed: okPacket.transferableHours + okPacket.conditionalHours,
       status: "approved_submitted",
       createdAt: okPacket.createdAt,
+      initialDraft: structuredClone(okDraft),
+      initialDraftDigest: okDigest,
+      finalApproved: structuredClone(okDraft),
+      finalOutput: structuredClone(okDraft),
+      finalOutputDigest: okDigest,
+      wasEdited: false,
+      citedProcedures: [],
+      draftSource: "deterministic_fallback",
       decidedAt: "2026-12-04T19:42:00Z",
       decidedBy: "Sgt. Marcus Vance (Badge TX-482910)",
       officerNote: "Verified syllabus & Chief signature attached. Cleared for CLEET submission.",
-      receiptHash: okReceiptHash,
+      receiptHash: okCanonicalReceipt.receiptHash,
+      sha256: okCanonicalReceipt.sha256,
     },
   ];
+
+  const moAssembledReceipt = makeCanonicalReceipt({
+    app_slug: "nuvola-ce-passport",
+    packetId: "pkt-mo-2026-001",
+    targetState: "MO",
+    eventType: "packet_assembled",
+    initialDraftDigest: moDigest,
+    timestamp: "2026-12-08T16:10:00Z",
+  });
 
   const receipts: ImmutableReceipt[] = [
     {
@@ -244,7 +324,8 @@ function createSeededState(): PassportStoreState {
       targetState: "MO",
       packetId: moPacket.id,
       summary: `Assembled MO POST reciprocity packet (${moPacket.transferableHours + moPacket.conditionalHours}h) and parked in Officer Approval Queue.`,
-      receiptHash: makeReceiptHash("pkt-mo-2026-001|MO|packet_assembled|2026-12-08T16:10:00Z"),
+      sha256: moAssembledReceipt.sha256,
+      receiptHash: moAssembledReceipt.receiptHash,
     },
     {
       id: okReceiptId,
@@ -254,7 +335,9 @@ function createSeededState(): PassportStoreState {
       targetState: "OK",
       packetId: okPacket.id,
       summary: `Officer signed & approved OK CLEET filing packet (${okPacket.transferableHours + okPacket.conditionalHours}h) for dispatch to ${okPacket.submissionEmail}.`,
-      receiptHash: okReceiptHash,
+      sha256: okCanonicalReceipt.sha256,
+      receiptHash: okCanonicalReceipt.receiptHash,
+      wasEdited: false,
     },
   ];
 
@@ -267,31 +350,53 @@ function createSeededState(): PassportStoreState {
   };
 }
 
-const globalStoreKey = "__NUVOLA_CE_PASSPORT_STORE__";
+const globalStoreKey = "__NUVOLA_CE_PASSPORT_PARTITIONED_STORE_V3__";
 
-function getState(): PassportStoreState {
+export function getPassportPartitionStore(): PartitionedAddonStore<PassportStoreState> {
   const g = globalThis as Record<string, unknown>;
   if (!g[globalStoreKey]) {
-    g[globalStoreKey] = createSeededState();
+    g[globalStoreKey] = new PartitionedAddonStore<PassportStoreState>(() => createSeededState());
   }
-  return g[globalStoreKey] as PassportStoreState;
+  return g[globalStoreKey] as PartitionedAddonStore<PassportStoreState>;
 }
 
 export function resetPassportStore(): void {
-  const g = globalThis as Record<string, unknown>;
-  g[globalStoreKey] = createSeededState();
+  getPassportPartitionStore().reset();
 }
 
-export function listCertificates(): CompletedCertificate[] {
-  return [...getState().certificates];
+function getPartitionState(partitionKey: string, nowMs?: number): PassportStoreState {
+  return getPassportPartitionStore().get(partitionKey, nowMs);
 }
 
-export function listPackets(filters?: {
-  targetState?: string;
-  status?: string;
-  memberId?: string;
-}): FilingPacket[] {
-  let result = [...getState().packets];
+export function createReadOnlySandboxPreview(existingSid?: string | null): PassportStoreState {
+  if (existingSid) {
+    const peeked = getPassportPartitionStore().sandboxes.peek(`sandbox:${existingSid}`);
+    if (peeked) {
+      return {
+        certificates: [...peeked.certificates],
+        packets: [...peeked.packets],
+        approvals: [...peeked.approvals],
+        receipts: [...peeked.receipts],
+        seq: peeked.seq,
+      };
+    }
+  }
+  return createSeededState();
+}
+
+export function listCertificates(partitionKey: string): CompletedCertificate[] {
+  return [...getPartitionState(partitionKey).certificates];
+}
+
+export function listPackets(
+  partitionKey: string,
+  filters?: {
+    targetState?: string;
+    status?: string;
+    memberId?: string;
+  }
+): FilingPacket[] {
+  let result = [...getPartitionState(partitionKey).packets];
   if (filters?.targetState) {
     const code = filters.targetState.toUpperCase();
     result = result.filter((p) => p.targetState === code);
@@ -305,15 +410,16 @@ export function listPackets(filters?: {
   return result;
 }
 
-export function listApprovals(): ApprovalQueueItem[] {
-  return [...getState().approvals];
+export function listApprovals(partitionKey: string): ApprovalQueueItem[] {
+  return [...getPartitionState(partitionKey).approvals];
 }
 
-export function listReceipts(): ImmutableReceipt[] {
-  return [...getState().receipts];
+export function listReceipts(partitionKey: string): ImmutableReceipt[] {
+  return [...getPartitionState(partitionKey).receipts];
 }
 
 export function addCertificate(input: {
+  partitionKey: string;
   courseCode: string;
   title: string;
   provider?: string;
@@ -329,7 +435,7 @@ export function addCertificate(input: {
   instructorCredentials?: string;
   actor?: string;
 }): { certificate: CompletedCertificate; receipt: ImmutableReceipt } {
-  const state = getState();
+  const state = getPartitionState(input.partitionKey);
   state.seq += 1;
   const nowIso = new Date().toISOString();
   const id = `cert-custom-${String(state.seq).padStart(3, "0")}`;
@@ -366,13 +472,23 @@ export function addCertificate(input: {
 
   state.certificates.unshift(certificate);
 
+  const canonical = makeCanonicalReceipt({
+    app_slug: "nuvola-ce-passport",
+    partition: input.partitionKey,
+    eventType: "certificate_logged",
+    certificateId: id,
+    certificateNumber: certificate.certificateNumber,
+    timestamp: nowIso,
+  });
+
   const receipt: ImmutableReceipt = {
     id: `rcpt-${String(state.seq).padStart(4, "0")}`,
     timestamp: nowIso,
     eventType: "certificate_logged",
     actor: input.actor || DEMO_OFFICER_PROFILE.officerName,
     summary: `Added certificate ${certificate.courseCode} (${certificate.title}, ${certificate.hours}h${certificate.iadlestNcp ? ", IADLEST NCP" : ""}).`,
-    receiptHash: makeReceiptHash(`${id}|${certificate.certificateNumber}|${nowIso}`),
+    sha256: canonical.sha256,
+    receiptHash: canonical.receiptHash,
   };
 
   state.receipts.unshift(receipt);
@@ -380,6 +496,7 @@ export function addCertificate(input: {
 }
 
 export function assembleAndQueuePacket(input: {
+  partitionKey: string;
   targetState: TargetStateCode;
   memberId?: string;
   officerName?: string;
@@ -391,13 +508,18 @@ export function assembleAndQueuePacket(input: {
   approvalRoute?: ApprovalRouteId;
   pricingTier?: "$9/mo member" | "$29 one-time filing packet";
   actor?: string;
+  coverSummaryOverride?: {
+    coverSummary: string;
+    draftSource: "amos_qwen4" | "deterministic_fallback";
+    citedProcedures: string[];
+  };
 }): {
   packet: FilingPacket;
   approval: ApprovalQueueItem;
   receipt: ImmutableReceipt;
   analysis: ReturnType<typeof evaluateReciprocity>;
 } {
-  const state = getState();
+  const state = getPartitionState(input.partitionKey);
   state.seq += 1;
   const nowIso = new Date().toISOString();
 
@@ -425,23 +547,48 @@ export function assembleAndQueuePacket(input: {
     targetState: input.targetState,
     approvalRoute: input.approvalRoute,
     pricingTier: input.pricingTier,
+    coverSummary: input.coverSummaryOverride?.coverSummary,
+    draftSource: input.coverSummaryOverride?.draftSource ?? "deterministic_fallback",
+    citedProcedures: input.coverSummaryOverride?.citedProcedures ?? [],
     analysis,
   });
 
   const hoursClaimed = packet.transferableHours + packet.conditionalHours;
+  const summary = `Submit ${hoursClaimed}h ${packet.targetState} POST reciprocity packet (${packet.approvalRouteLabel}) to ${packet.postAuthority}.`;
+  const initialDraft = buildPacketDraftPayload(packet, summary);
+  const initialDraftDigest = sha256Canonical(initialDraft);
+
+  packet.initialDraft = structuredClone(initialDraft);
+  packet.initialDraftDigest = initialDraftDigest;
 
   const approval: ApprovalQueueItem = {
     id: approvalId,
     packetId: packet.id,
     targetState: packet.targetState,
+    targetAgency: packet.targetAgency,
     postAuthority: packet.postAuthority,
     officerName: packet.officerName,
-    summary: `Submit ${hoursClaimed}h ${packet.targetState} POST reciprocity packet (${packet.approvalRouteLabel}) to ${packet.postAuthority}.`,
+    summary,
+    coverSummary: packet.coverSummary,
     destination: packet.submissionEmail,
     hoursClaimed,
     status: "pending_officer_signoff",
     createdAt: nowIso,
+    initialDraft: structuredClone(initialDraft),
+    initialDraftDigest,
+    citedProcedures: [...(packet.citedProcedures ?? [])],
+    draftSource: packet.draftSource,
   };
+
+  const canonical = makeCanonicalReceipt({
+    app_slug: "nuvola-ce-passport",
+    partition: input.partitionKey,
+    eventType: "packet_assembled",
+    packetId: packet.id,
+    approvalId: approval.id,
+    initialDraftDigest,
+    timestamp: nowIso,
+  });
 
   const receipt: ImmutableReceipt = {
     id: `rcpt-${String(state.seq).padStart(4, "0")}`,
@@ -451,7 +598,8 @@ export function assembleAndQueuePacket(input: {
     targetState: packet.targetState,
     packetId: packet.id,
     summary: `Assembled ${packet.targetState} POST filing packet (${hoursClaimed}h) and parked in Officer Approval Queue (no auto-filing).`,
-    receiptHash: makeReceiptHash(`${packet.id}|${approval.id}|${nowIso}`),
+    sha256: canonical.sha256,
+    receiptHash: canonical.receiptHash,
   };
 
   state.packets.unshift(packet);
@@ -461,17 +609,76 @@ export function assembleAndQueuePacket(input: {
   return { packet, approval, receipt, analysis };
 }
 
+export async function assembleAndQueuePacketWithQwen(input: {
+  partitionKey: string;
+  mode: NuvolaRuntimeMode;
+  requestHeaders?: Headers;
+  targetState: TargetStateCode;
+  memberId?: string;
+  officerName?: string;
+  badgeNumber?: string;
+  tcolePid?: string;
+  homeState?: string;
+  originatingAgency?: string;
+  targetAgency?: string;
+  approvalRoute?: ApprovalRouteId;
+  pricingTier?: "$9/mo member" | "$29 one-time filing packet";
+  actor?: string;
+}): Promise<ReturnType<typeof assembleAndQueuePacket>> {
+  const state = getPartitionState(input.partitionKey);
+  const analysis = evaluateReciprocity(state.certificates, input.targetState);
+  const officerName = input.officerName?.trim() || DEMO_OFFICER_PROFILE.officerName;
+  const badgeNumber = input.badgeNumber?.trim() || DEMO_OFFICER_PROFILE.badgeNumber;
+  const originatingAgency =
+    input.originatingAgency?.trim() || DEMO_OFFICER_PROFILE.originatingAgency;
+  const targetAgency =
+    input.targetAgency?.trim() ||
+    `${analysis.targetState.name} Receiving Law Enforcement Agency`;
+
+  const deterministicSummary = buildDeterministicCoverSummary({
+    officerName,
+    badgeNumber,
+    originatingAgency,
+    targetAgency,
+    analysis,
+    approvalRouteLabel: analysis.recommendedRouteLabel,
+  });
+
+  const drafted = await generateWithAmosQwen<string>({
+    appSlug: "nuvola-ce-passport",
+    taskFamily: "post_reciprocity_cover_summary",
+    mode: input.mode,
+    requestHeaders: input.requestHeaders,
+    systemPrompt:
+      "You are a law enforcement POST continuing education reciprocity specialist. Draft a concise 2-sentence cover summary for an out-of-state CE reciprocity filing packet citing exact transferable and agency-verified hours.",
+    userPrompt: `Officer: ${officerName} (${badgeNumber}) from ${originatingAgency} transferring to ${targetAgency} (${analysis.targetState.postAuthority}). Hours: ${analysis.transferableHours}h direct + ${analysis.conditionalHours}h conditional / ${analysis.requiredHours}h required. Route: ${analysis.recommendedRouteLabel}.`,
+    fallback: () => deterministicSummary,
+  });
+
+  return assembleAndQueuePacket({
+    ...input,
+    coverSummaryOverride: {
+      coverSummary: drafted.output,
+      draftSource: drafted.source,
+      citedProcedures: drafted.citedProcedures,
+    },
+  });
+}
+
 export function decideApproval(input: {
+  partitionKey: string;
   approvalId: string;
   action: "approve" | "reject";
   decidedBy?: string;
   officerNote?: string;
+  rationale?: string;
+  editedPayload?: Record<string, unknown> | null;
 }): {
   approval: ApprovalQueueItem;
   packet: FilingPacket;
   receipt: ImmutableReceipt;
 } {
-  const state = getState();
+  const state = getPartitionState(input.partitionKey);
   const approval = state.approvals.find((a) => a.id === input.approvalId);
   if (!approval) {
     throw new Error(`Approval queue item "${input.approvalId}" not found.`);
@@ -487,24 +694,79 @@ export function decideApproval(input: {
     input.decidedBy?.trim() ||
     `${DEMO_OFFICER_PROFILE.officerName} (Badge ${DEMO_OFFICER_PROFILE.badgeNumber})`;
 
-  const receiptHash = makeReceiptHash(
-    `${approval.id}|${packet.id}|${input.action}|${actor}|${nowIso}`
-  );
+  const pref = resolvePreferencePair({
+    initialDraft: approval.initialDraft,
+    initialDraftDigest: approval.initialDraftDigest,
+    editedPayload: input.editedPayload,
+  });
 
-  approval.decidedAt = nowIso;
-  approval.decidedBy = actor;
-  approval.officerNote =
+  if (pref.wasEdited) {
+    if (typeof pref.finalOutput.summary === "string" && pref.finalOutput.summary.trim()) {
+      approval.summary = pref.finalOutput.summary.trim();
+    }
+    if (typeof pref.finalOutput.destination === "string" && pref.finalOutput.destination.trim()) {
+      approval.destination = pref.finalOutput.destination.trim();
+      packet.submissionEmail = pref.finalOutput.destination.trim();
+    }
+    if (typeof pref.finalOutput.targetAgency === "string" && pref.finalOutput.targetAgency.trim()) {
+      const nextTarget = pref.finalOutput.targetAgency.trim();
+      approval.targetAgency = nextTarget;
+      packet.targetAgency = nextTarget;
+      packet.coverSheet.targetAgency = nextTarget;
+    }
+    if (typeof pref.finalOutput.coverSummary === "string" && pref.finalOutput.coverSummary.trim()) {
+      const nextCover = pref.finalOutput.coverSummary.trim();
+      approval.coverSummary = nextCover;
+      packet.coverSummary = nextCover;
+      packet.coverSheet.coverSummary = nextCover;
+    }
+  }
+
+  const note =
     input.officerNote?.trim() ||
+    input.rationale?.trim() ||
     (input.action === "approve"
       ? "Officer reviewed course crosswalk, verified syllabus attachments, and authorized POST submission."
       : "Officer requested packet revision prior to POST submission.");
-  approval.receiptHash = receiptHash;
+
+  const decisionNormalized = input.action === "approve" ? "approved" : "rejected";
+  const canonical = makeCanonicalReceipt({
+    app_slug: "nuvola-ce-passport",
+    partition: input.partitionKey,
+    approvalId: approval.id,
+    packetId: packet.id,
+    decision: decisionNormalized,
+    actor,
+    rationale: note,
+    initialDraftDigest: pref.initialDraftDigest,
+    finalOutputDigest: pref.finalOutputDigest,
+    wasEdited: pref.wasEdited,
+    timestamp: nowIso,
+  });
+
+  approval.decidedAt = nowIso;
+  approval.decidedBy = actor;
+  approval.officerNote = note;
+  approval.rationale = note;
+  approval.finalApproved = pref.finalOutput;
+  approval.finalOutput = pref.finalOutput;
+  approval.finalOutputDigest = pref.finalOutputDigest;
+  approval.wasEdited = pref.wasEdited;
+  approval.receiptHash = canonical.receiptHash;
+  approval.sha256 = canonical.sha256;
   approval.status =
     input.action === "approve" ? "approved_submitted" : "rejected_revision";
 
   packet.status =
     input.action === "approve" ? "submitted" : "revision_requested";
   packet.updatedAt = nowIso;
+  packet.finalApproved = pref.finalOutput;
+  packet.finalOutput = pref.finalOutput;
+  packet.finalOutputDigest = pref.finalOutputDigest;
+  packet.wasEdited = pref.wasEdited;
+  const { markdown: _unusedMd, ...packetWithoutMd } = packet;
+  void _unusedMd;
+  packet.markdown = buildPacketMarkdown(packetWithoutMd);
 
   const receiptId = `rcpt-${String(state.seq).padStart(4, "0")}`;
   packet.receiptId = receiptId;
@@ -521,9 +783,11 @@ export function decideApproval(input: {
     packetId: packet.id,
     summary:
       input.action === "approve"
-        ? `Officer approved & signed ${packet.targetState} POST filing packet (${approval.hoursClaimed}h) for dispatch to ${packet.submissionEmail}.`
+        ? `Officer approved${pref.wasEdited ? " (edited)" : ""} & signed ${packet.targetState} POST filing packet (${approval.hoursClaimed}h) for dispatch to ${packet.submissionEmail}.`
         : `Officer placed ${packet.targetState} POST packet (${packet.id}) on hold for revision.`,
-    receiptHash,
+    sha256: canonical.sha256,
+    receiptHash: canonical.receiptHash,
+    wasEdited: pref.wasEdited,
   };
 
   state.receipts.unshift(receipt);
