@@ -44,7 +44,23 @@ export async function POST(request: Request): Promise<Response> {
     const ctx = resolveNuvolaRequestContext(request);
     let body: Record<string, unknown>;
     try {
-      body = (await request.json()) as Record<string, unknown>;
+      const parsed: unknown = await request.json();
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed)
+      ) {
+        return jsonWithNuvolaContext(
+          ctx,
+          {
+            ok: false,
+            error: "invalid_json",
+            message: "Request body must be a JSON object.",
+          },
+          { status: 400 }
+        );
+      }
+      body = parsed as Record<string, unknown>;
     } catch {
       return jsonWithNuvolaContext(
         ctx,

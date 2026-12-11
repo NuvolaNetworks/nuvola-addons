@@ -147,7 +147,15 @@ function jsonRpcError(
 export async function POST(request: Request): Promise<Response> {
   let rpc: JsonRpcRequest;
   try {
-    rpc = (await request.json()) as JsonRpcRequest;
+    const parsed: unknown = await request.json();
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      return jsonRpcError(null, -32600, "Invalid Request: JSON-RPC payload must be an object.", 400);
+    }
+    rpc = parsed as JsonRpcRequest;
   } catch {
     return jsonRpcError(null, -32700, "Parse error: invalid JSON payload.", 400);
   }

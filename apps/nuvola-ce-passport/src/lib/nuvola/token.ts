@@ -39,6 +39,7 @@ export interface NuvolaTokenClaims {
   granted_scopes?: string[];
   scope?: string;
   return_url?: string;
+  plugin_slug?: string;
   [key: string]: unknown;
 }
 
@@ -73,12 +74,16 @@ export class NuvolaTokenError extends Error {
     | "INVALID_SIGNATURE"
     | "TOKEN_EXPIRED"
     | "TOKEN_NOT_YET_VALID"
-    | "INVALID_PURPOSE";
+    | "INVALID_PURPOSE"
+    | "MISSING_TENANT_CLAIM"
+    | "INVALID_PLUGIN_SLUG";
+  readonly status: number;
 
   constructor(code: NuvolaTokenError["code"], message: string) {
     super(message);
     this.name = "NuvolaTokenError";
     this.code = code;
+    this.status = code === "MISSING_SECRET" ? 500 : 401;
   }
 }
 
@@ -98,6 +103,43 @@ export function extractTenantIdClaim(claims: Record<string, unknown>): string {
   const raw = claims.corporation_id || claims.academy_id || claims.agency_id;
   if (raw === undefined || raw === null) return "";
   return String(raw).trim();
+}
+
+export const NUVOLA_PLUGIN_SLUG = "nuvola-ce-passport" as const;
+
+/**
+ * Trusted return destinations. Anything else (javascript:, http:, untrusted
+ * external domains) is replaced with the canonical addons URL.
+ */
+const RETURN_URL_FALLBACK = "https://classen.nuvolaacademy.com/addons";
+
+function isTrustedReturnHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "nuvolaacademy.com" ||
+    host.endsWith(".nuvolaacademy.com") ||
+    host === "amoslabs.com" ||
+    host.endsWith(".amoslabs.com")
+  );
+}
+
+export function sanitizeReturnUrl(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return RETURN_URL_FALLBACK;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return RETURN_URL_FALLBACK;
+  }
+  if (parsed.protocol !== "https:") {
+    return RETURN_URL_FALLBACK;
+  }
+  if (!isTrustedReturnHost(parsed.hostname)) {
+    return RETURN_URL_FALLBACK;
+  }
+  return parsed.toString();
 }
 
 export function getSigningSecret(explicitSecret?: string): string {
@@ -179,6 +221,7 @@ export function signNuvolaToken(
     iat: claims.iat ?? now,
     exp: claims.exp ?? now + ttl,
     jti: claims.jti ?? randomUUID(),
+    plugin_slug: claims.plugin_slug ?? NUVOLA_PLUGIN_SLUG,
   };
 
   const encodedHeader = base64UrlEncode(JSON.stringify(header));
@@ -235,8 +278,12 @@ export function verifyNuvolaToken(
   const now = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
   const tolerance = options?.clockToleranceSeconds ?? 30;
 
-  if (typeof payload.exp !== "number" || now > payload.exp + tolerance) {
-    throw new NuvolaTokenError("TOKEN_EXPIRED", "JWT token has expired.");
+  if (
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    now > payload.exp + tolerance
+  ) {
+    throw new NuvolaTokenError("TOKEN_EXPIRED", "JWT token has expired or has an invalid exp claim.");
   }
 
   if (typeof payload.nbf === "number" && now + tolerance < payload.nbf) {
@@ -250,11 +297,30 @@ export function verifyNuvolaToken(
     );
   }
 
+  if (
+    payload.plugin_slug !== undefined &&
+    payload.plugin_slug !== null &&
+    String(payload.plugin_slug).trim() !== NUVOLA_PLUGIN_SLUG
+  ) {
+    throw new NuvolaTokenError(
+      "INVALID_PLUGIN_SLUG",
+      `Token was issued for a different Nuvola plugin ("${String(payload.plugin_slug)}"). Expected "${NUVOLA_PLUGIN_SLUG}".`
+    );
+  }
+
   const scopes = normalizeScopes(payload.scopes ?? payload.granted_scopes ?? payload.scope);
   const memberId = String(payload.member_id ?? payload.user_id ?? payload.sub ?? "member_unknown");
-  const explicitTenant = extractTenantIdClaim(payload as Record<string, unknown>);
-  const tenantKey = explicitTenant || "acad_classen_buck";
-  const academyId = String(payload.academy_id || explicitTenant || "acad_classen_buck");
+  const tenantKey = extractTenantIdClaim(payload as Record<string, unknown>);
+  if (!tenantKey) {
+    throw new NuvolaTokenError(
+      "MISSING_TENANT_CLAIM",
+      "Token is missing a required tenant claim (corporation_id, academy_id, or agency_id)."
+    );
+  }
+  const academyId =
+    payload.academy_id !== undefined && payload.academy_id !== null && String(payload.academy_id).trim()
+      ? String(payload.academy_id).trim()
+      : tenantKey;
 
   return {
     purpose: payload.purpose,
@@ -289,9 +355,7 @@ export function verifyNuvolaToken(
     homeState: String(payload.home_state ?? "TX"),
     tcolePid: String(payload.tcole_pid ?? "482910"),
     scopes,
-    returnUrl: String(
-      payload.return_url ?? "https://classen.nuvolaacademy.com/addons"
-    ),
+    returnUrl: sanitizeReturnUrl(payload.return_url),
     exp: payload.exp,
     iat: typeof payload.iat === "number" ? payload.iat : now,
     raw: payload,
@@ -336,6 +400,7 @@ export function signNuvolaSessionToken(
       tcole_pid: context.tcolePid,
       scopes: context.scopes,
       return_url: context.returnUrl,
+      plugin_slug: NUVOLA_PLUGIN_SLUG,
     },
     {
       secret: options?.secret,
@@ -368,7 +433,12 @@ export function parseCookieValue(
     if (idx === -1) continue;
     const key = pair.slice(0, idx).trim();
     if (key === cookieName) {
-      return decodeURIComponent(pair.slice(idx + 1).trim());
+      try {
+        return decodeURIComponent(pair.slice(idx + 1).trim());
+      } catch {
+        // Malformed percent-encoding in the cookie value is treated as absent.
+        return null;
+      }
     }
   }
   return null;
