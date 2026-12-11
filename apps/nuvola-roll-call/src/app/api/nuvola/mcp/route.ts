@@ -195,7 +195,11 @@ export async function GET() {
 export async function POST(request: Request) {
   let body: JsonRpcRequest;
   try {
-    body = (await request.json()) as JsonRpcRequest;
+    const parsed: unknown = await request.json();
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonRpcError(null, -32600, "Invalid Request: expected a JSON object payload", 400);
+    }
+    body = parsed as JsonRpcRequest;
   } catch {
     return jsonRpcError(null, -32700, "Parse error: invalid JSON payload", 400);
   }

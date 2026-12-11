@@ -23,27 +23,35 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const briefingId = url.searchParams.get("briefingId");
   const format = url.searchParams.get("format");
+  // Sanitize briefingId for safe Content-Disposition filenames.
+  const safeBriefingId = briefingId
+    ? briefingId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
+    : "";
 
   if (format === "csv") {
     const csv = exportRosterCsv(ctx.partitionKey, briefingId);
-    const filename = briefingId ? `roll-call-roster-${briefingId}.csv` : "roll-call-roster-all.csv";
+    const filename = safeBriefingId
+      ? `roll-call-roster-${safeBriefingId}.csv`
+      : "roll-call-roster-all.csv";
     return new Response(csv, {
       status: 200,
       headers: withRuntimeHeaders(ctx, {
         "Content-Type": "text/csv; charset=utf-8",
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Disposition": `attachment; filename=${filename}`,
       }),
     });
   }
 
   if (format === "markdown" || format === "md") {
     const md = exportRosterMarkdown(ctx.partitionKey, briefingId);
-    const filename = briefingId ? `roll-call-roster-${briefingId}.md` : "roll-call-roster-all.md";
+    const filename = safeBriefingId
+      ? `roll-call-roster-${safeBriefingId}.md`
+      : "roll-call-roster-all.md";
     return new Response(md, {
       status: 200,
       headers: withRuntimeHeaders(ctx, {
         "Content-Type": "text/markdown; charset=utf-8",
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Disposition": `attachment; filename=${filename}`,
       }),
     });
   }
@@ -64,7 +72,15 @@ export async function POST(request: Request) {
 
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed: unknown = await request.json();
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonWithRuntime(
+        ctx,
+        { ok: false, error: "Request body must be a JSON object" },
+        400
+      );
+    }
+    body = parsed as Record<string, unknown>;
   } catch {
     return jsonWithRuntime(ctx, { ok: false, error: "Invalid JSON body" }, 400);
   }
