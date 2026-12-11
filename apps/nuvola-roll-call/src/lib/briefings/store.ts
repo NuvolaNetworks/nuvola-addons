@@ -1915,10 +1915,14 @@ export function logMcpToolAudit(
 
 function escapeCsvCell(value: string | number | boolean): string {
   const s = String(value);
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
+  // Neutralize spreadsheet formula injection: prefix string cells whose raw or
+  // leading-whitespace-trimmed value starts with a formula trigger character.
+  const isFormulaLike = /^[=+\-@\t\r]/.test(s) || /^[=+\-@\t\r]/.test(s.trimStart());
+  const safe = isFormulaLike ? `'${s}` : s;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return s;
+  return safe;
 }
 
 export function exportRosterCsv(partitionKey: string, briefingId?: string | null): string {

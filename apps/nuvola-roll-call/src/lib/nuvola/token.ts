@@ -74,6 +74,16 @@ export class NuvolaAuthError extends Error {
 
 const CLOCK_SKEW_SECONDS = 60;
 
+function assertPluginSlug(claims: { plugin_slug?: unknown }): void {
+  if (claims.plugin_slug !== PLUGIN_SLUG) {
+    throw new NuvolaAuthError(
+      `Token plugin_slug does not match this plugin (${PLUGIN_SLUG})`,
+      401,
+      "INVALID_PLUGIN_SLUG"
+    );
+  }
+}
+
 function base64UrlEncode(input: Buffer | string): string {
   const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
   return buf.toString("base64url");
@@ -191,6 +201,7 @@ export function verifyHs256Jwt<T extends { purpose: string; iat: number; exp: nu
 
 export function verifyNuvolaLaunchToken(token: string, secret?: string, nowSec?: number): NuvolaLaunchClaims {
   const claims = verifyHs256Jwt<NuvolaLaunchClaims>(token, NUVOLA_LAUNCH_PURPOSE, secret, nowSec);
+  assertPluginSlug(claims);
   const orgId = claims.corporation_id || claims.academy_id || claims.agency_id;
   if (!claims.jti || !claims.user_id || !orgId || !claims.plugin_slug) {
     throw new NuvolaAuthError("Launch token missing required identity claims", 401, "INCOMPLETE_LAUNCH_CLAIMS");
@@ -201,6 +212,7 @@ export function verifyNuvolaLaunchToken(token: string, secret?: string, nowSec?:
 
 export function verifyNuvolaCallToken(token: string, secret?: string, nowSec?: number): NuvolaCallClaims {
   const claims = verifyHs256Jwt<NuvolaCallClaims>(token, NUVOLA_CALL_PURPOSE, secret, nowSec);
+  assertPluginSlug(claims);
   const orgId = claims.corporation_id || claims.academy_id || claims.agency_id;
   if (!claims.plugin_call_id || !claims.user_id || !orgId || !claims.plugin_slug) {
     throw new NuvolaAuthError("Call token missing required call claims", 401, "INCOMPLETE_CALL_CLAIMS");
@@ -247,6 +259,7 @@ export function signNuvolaSessionToken(
 
 export function verifyNuvolaSessionToken(token: string, secret?: string, nowSec?: number): NuvolaSessionClaims {
   const claims = verifyHs256Jwt<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, secret, nowSec);
+  assertPluginSlug(claims);
   const orgId = claims.corporation_id || claims.academy_id || claims.agency_id;
   if (!claims.user_id || !orgId) {
     throw new NuvolaAuthError("Session token missing supervisor identity claims", 401, "INCOMPLETE_SESSION_CLAIMS");
@@ -270,7 +283,12 @@ export function parseCookieHeader(cookieHeader: string | null, name: string): st
     if (eqIndex === -1) continue;
     const key = pair.slice(0, eqIndex).trim();
     if (key === name) {
-      return decodeURIComponent(pair.slice(eqIndex + 1).trim());
+      try {
+        return decodeURIComponent(pair.slice(eqIndex + 1).trim());
+      } catch {
+        // Malformed percent-encoding (e.g. stray '%'): treat as no usable cookie.
+        return null;
+      }
     }
   }
   return null;

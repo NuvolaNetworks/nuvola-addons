@@ -243,8 +243,27 @@ export function resolveRequestRuntime(request?: Request): RuntimeContext {
   const cookieHeader = request.headers.get("cookie");
   const rawSessionCookie = parseCookieHeader(cookieHeader, NUVOLA_SESSION_COOKIE);
   if (rawSessionCookie) {
+    // A session cookie minted for a different plugin is refused outright,
+    // not downgraded to an anonymous sandbox session.
+    let sessionClaims = null;
+    let foreignPluginSlug = false;
     try {
-      const sessionClaims = verifyNuvolaSessionToken(rawSessionCookie);
+      sessionClaims = verifyNuvolaSessionToken(rawSessionCookie);
+    } catch (err) {
+      if (err instanceof NuvolaAuthError && err.code === "INVALID_PLUGIN_SLUG") {
+        foreignPluginSlug = true;
+      } else {
+        sessionClaims = null;
+      }
+    }
+    if (foreignPluginSlug) {
+      throw new NuvolaAuthError(
+        `Session cookie plugin_slug does not match this plugin (${PLUGIN_SLUG})`,
+        401,
+        "INVALID_PLUGIN_SLUG"
+      );
+    }
+    if (sessionClaims) {
       const tenantKey = extractCanonicalTenantKey(
         sessionClaims as unknown as Record<string, unknown>
       );
@@ -263,9 +282,8 @@ export function resolveRequestRuntime(request?: Request): RuntimeContext {
         grantedScopes: [...sessionClaims.granted_scopes],
         forwardAmosIdentity: amosIdentity,
       };
-    } catch {
-      // Fall through to isolated per-session public sandbox when browser cookie is expired/absent
     }
+    // Fall through to isolated per-session public sandbox when browser cookie is expired/invalid.
   }
 
   const existingSandboxSid = parseCookieHeader(cookieHeader, SANDBOX_COOKIE_NAME);

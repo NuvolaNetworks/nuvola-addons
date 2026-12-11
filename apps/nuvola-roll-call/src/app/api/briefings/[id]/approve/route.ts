@@ -16,6 +16,35 @@ const INLINE_EDIT_KEYS = [
   "targetShifts",
 ] as const;
 
+const ACTION_ALIASES = new Map<string, "approve" | "reject">([
+  ["approve", "approve"],
+  ["approved", "approve"],
+  ["reject", "reject"],
+  ["rejected", "reject"],
+  ["deny", "reject"],
+  ["denied", "reject"],
+]);
+
+function resolveDecision(body: Record<string, unknown>): "approve" | "reject" | null {
+  // Default to 'approve' only for an empty {} body with neither field present.
+  if (body.action === undefined && body.decision === undefined) {
+    return Object.keys(body).length === 0 ? "approve" : null;
+  }
+  let result: "approve" | "reject" | null = null;
+  for (const field of [body.action, body.decision]) {
+    if (field === undefined) continue;
+    if (typeof field !== "string") return null;
+    const normalized = field.trim().toLowerCase();
+    // Explicit Map lookup: Object.prototype keys ('constructor', '__proto__',
+    // 'toString', ...) never match and yield null -> HTTP 400.
+    const mapped = ACTION_ALIASES.get(normalized) ?? null;
+    if (mapped === null) return null;
+    if (result !== null && result !== mapped) return null;
+    result = mapped;
+  }
+  return result;
+}
+
 function extractEditedPayloadFromBody(
   body: Record<string, unknown>
 ): Record<string, unknown> | null {
@@ -55,13 +84,32 @@ export async function POST(
   try {
     const raw = await request.text();
     if (raw.trim()) {
-      body = JSON.parse(raw) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return jsonWithRuntime(
+          ctx,
+          { ok: false, error: "Request body must be a JSON object" },
+          400
+        );
+      }
+      body = parsed as Record<string, unknown>;
     }
   } catch {
     return jsonWithRuntime(ctx, { ok: false, error: "Invalid JSON body" }, 400);
   }
 
-  const action = body.action === "reject" ? "reject" : "approve";
+  const action = resolveDecision(body);
+  if (action === null) {
+    return jsonWithRuntime(
+      ctx,
+      {
+        ok: false,
+        error:
+          "Unrecognized action/decision. Expected one of: approve, approved, reject, rejected, deny, denied",
+      },
+      400
+    );
+  }
   const reviewerName = ctx.authenticated
     ? ctx.userName
     : typeof body.reviewerName === "string" && body.reviewerName.trim()

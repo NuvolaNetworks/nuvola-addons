@@ -19,10 +19,12 @@ import {
   NUVOLA_LAUNCH_PURPOSE,
   NUVOLA_SESSION_COOKIE,
   hasScopes,
+  parseCookieHeader,
   signHs256Jwt,
   signNuvolaSessionToken,
   verifyNuvolaCallToken,
   verifyNuvolaLaunchToken,
+  verifyNuvolaSessionToken,
 } from "../src/lib/nuvola/token.ts";
 import {
   BoundedSandboxStore,
@@ -964,5 +966,261 @@ describe("End-to-End Sandbox REST Workflow (Generate -> Approve -> Sign-Off -> E
     assert.ok(
       listBody.briefings.some((b) => b.id === created.briefing.id && b.status === "approved")
     );
+  });
+});
+
+describe("Hardening: Approval Action Validation, CSV Formula Injection, Filename Sanitization & Token/Body Guards", () => {
+  async function createSandboxBriefing() {
+    const res = await briefingsPost(
+      new Request("http://localhost:3000/api/briefings", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ topic: "crisis_intervention", focusArea: "Hardening suite focus" }),
+      })
+    );
+    assert.equal(res.status, 201);
+    return { cookie: extractCookiePair(res), body: await res.json() };
+  }
+
+  it("rejects unrecognized and non-string approval actions/decisions with HTTP 400", async () => {
+    const { cookie, body: created } = await createSandboxBriefing();
+    const id = created.briefing.id;
+
+    for (const payload of [
+      { action: "maybe" },
+      // Prototype-chain keys must not resolve via plain-object lookups.
+      { action: "constructor" },
+      { action: "__proto__" },
+      { action: "toString" },
+      { decision: "hasOwnProperty" },
+      { action: "reject", decision: "maybe" },
+      { action: "approve", decision: "reject" },
+      { decision: "abstain" },
+      { action: 42 },
+      { decision: true },
+      { action: null },
+      { noteOnly: "field present but no action/decision" },
+    ]) {
+      const res = await approvePost(
+        new Request(`http://localhost:3000/api/briefings/${id}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie },
+          body: JSON.stringify(payload),
+        }),
+        { params: Promise.resolve({ id }) }
+      );
+      assert.equal(res.status, 400, `expected 400 for payload ${JSON.stringify(payload)}`);
+    }
+
+    // Briefing must remain pending after the rejected attempts.
+    const stillPending = await approvePost(
+      new Request(`http://localhost:3000/api/briefings/${id}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ decision: "approved" }),
+      }),
+      { params: Promise.resolve({ id }) }
+    );
+    assert.equal(stillPending.status, 200);
+    assert.equal((await stillPending.json()).briefing.status, "approved");
+  });
+
+  it("accepts deny/denied aliases as reject and defaults empty {} and empty bodies to approve", async () => {
+    const { cookie, body: created } = await createSandboxBriefing();
+    const denyRes = await approvePost(
+      new Request(`http://localhost:3000/api/briefings/${created.briefing.id}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ action: "denied", reviewerName: "Lt. Hardening" }),
+      }),
+      { params: Promise.resolve({ id: created.briefing.id }) }
+    );
+    assert.equal(denyRes.status, 200);
+    const denied = await denyRes.json();
+    // Rejects are archived; the receipt records the rejected decision.
+    assert.equal(denied.briefing.status, "archived");
+    assert.equal(denied.receipt.action, "briefing.rejected");
+
+    // Empty JSON object {} -> defaults to approve.
+    const { cookie: cookie2, body: created2 } = await createSandboxBriefing();
+    const emptyObjRes = await approvePost(
+      new Request(`http://localhost:3000/api/briefings/${created2.briefing.id}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookie2 },
+        body: "{}",
+      }),
+      { params: Promise.resolve({ id: created2.briefing.id }) }
+    );
+    assert.equal(emptyObjRes.status, 200);
+    assert.equal((await emptyObjRes.json()).briefing.status, "approved");
+
+    // Completely empty body (no content) -> defaults to approve.
+    const { cookie: cookie3, body: created3 } = await createSandboxBriefing();
+    const emptyBodyRes = await approvePost(
+      new Request(`http://localhost:3000/api/briefings/${created3.briefing.id}/approve`, {
+        method: "POST",
+        headers: { cookie: cookie3 },
+      }),
+      { params: Promise.resolve({ id: created3.briefing.id }) }
+    );
+    assert.equal(emptyBodyRes.status, 200);
+    assert.equal((await emptyBodyRes.json()).briefing.status, "approved");
+  });
+
+  it("rejects null, array, and scalar JSON bodies with HTTP 400", async () => {
+    const { cookie, body: created } = await createSandboxBriefing();
+    for (const raw of ["null", "[]", "[1,2]", '"approve"', "42"]) {
+      const res = await approvePost(
+        new Request(`http://localhost:3000/api/briefings/${created.briefing.id}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie },
+          body: raw,
+        }),
+        { params: Promise.resolve({ id: created.briefing.id }) }
+      );
+      assert.equal(res.status, 400, `expected 400 for body ${raw}`);
+    }
+
+    const createBad = await briefingsPost(
+      new Request("http://localhost:3000/api/briefings", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "null",
+      })
+    );
+    assert.equal(createBad.status, 400);
+    const createArr = await briefingsPost(
+      new Request("http://localhost:3000/api/briefings", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "[]",
+      })
+    );
+    assert.equal(createArr.status, 400);
+
+    const attBad = await attendancePost(
+      new Request("http://localhost:3000/api/briefings/attendance", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: "null",
+      })
+    );
+    assert.equal(attBad.status, 400);
+
+    const mcpArr = await mcpPost(
+      new Request("http://localhost:3000/api/nuvola/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "[1,2,3]",
+      })
+    );
+    assert.equal(mcpArr.status, 400);
+    const mcpArrBody = await mcpArr.json();
+    assert.equal(mcpArrBody.error?.code ?? mcpArrBody.error, -32600);
+  });
+
+  it("neutralizes spreadsheet formula injection in exported CSV cells", async () => {
+    const { cookie, body: created } = await createSandboxBriefing();
+    const id = created.briefing.id;
+
+    const signOff = await attendancePost(
+      new Request("http://localhost:3000/api/briefings/attendance", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          briefingId: id,
+          badgeNumber: "=1+1",
+          officerName: "+cmd|' /C calc'!A0",
+          shiftName: "  -2+3",
+          squad: "@SUM(A1:A9)",
+          answers: [1, 1, 1],
+        }),
+      })
+    );
+    assert.equal(signOff.status, 201);
+
+    const csvRes = await attendanceGet(
+      new Request(`http://localhost:3000/api/briefings/attendance?briefingId=${encodeURIComponent(id)}&format=csv`, {
+        headers: { cookie },
+      })
+    );
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    const csvLines = csvText.trim().split("\n");
+    const dataLine = csvLines[csvLines.length - 1];
+    // Formula-trigger cells are prefixed with a single quote; cells containing
+    // commas/quotes additionally get CSV quoting around the neutralized value.
+    assert.ok(dataLine.includes("'=1+1"), `'= cell not neutralized: ${dataLine}`);
+    assert.ok(
+      dataLine.includes("'+cmd|'"),
+      `formula cell not neutralized: ${dataLine}`
+    );
+    assert.ok(
+      dataLine.includes("'-2+3") || dataLine.includes("'\"-2+3"),
+      `trimmed-leading formula cell not neutralized: ${dataLine}`
+    );
+    assert.ok(dataLine.includes("'@SUM(A1:A9)"), `@ formula cell not neutralized: ${dataLine}`);
+  });
+
+  it("sanitizes briefingId in Content-Disposition filenames to safe characters", async () => {
+    const res = await attendanceGet(
+      new Request(
+        "http://localhost:3000/api/briefings/attendance?briefingId=abc%22%3B%0d%0aX-Injected%3a%20yes&format=csv",
+        { headers: { cookie: "x=1" } }
+      )
+    );
+    assert.equal(res.status, 200);
+    const cd = res.headers.get("content-disposition") ?? "";
+    assert.match(
+      cd,
+      /^attachment; filename=roll-call-roster-abcX-Injectedyes\.csv$/,
+      `unsafe filename header: ${cd}`
+    );
+    assert.ok(!cd.includes('"'), "no stray quotes in content-disposition");
+    assert.ok(!cd.includes("\r") && !cd.includes("\n"), "no CRLF injection in content-disposition");
+
+    // Fully unsafe briefingId collapses to the -all fallback name.
+    const res2 = await attendanceGet(
+      new Request("http://localhost:3000/api/briefings/attendance?briefingId=%22%0d%0a&format=markdown", {
+        headers: { cookie: "x=1" },
+      })
+    );
+    const cd2 = res2.headers.get("content-disposition") ?? "";
+    assert.match(cd2, /^attachment; filename=roll-call-roster-all\.md$/, `fallback filename header: ${cd2}`);
+  });
+
+  it("rejects launch/call/session tokens minted for a different plugin_slug", async () => {
+    assert.throws(
+      () => verifyNuvolaLaunchToken(makeLaunchToken({ plugin_slug: "other-plugin" }), TEST_SECRET),
+      (err) => err.status === 401 && err.code === "INVALID_PLUGIN_SLUG"
+    );
+    assert.throws(
+      () =>
+        verifyNuvolaCallToken(
+          makeCallToken(["courses.read"], { plugin_slug: "other-plugin" }),
+          TEST_SECRET
+        ),
+      (err) => err.status === 401 && err.code === "INVALID_PLUGIN_SLUG"
+    );
+    assert.throws(
+      () => verifyNuvolaSessionToken(makeLaunchToken({ plugin_slug: "" }), TEST_SECRET),
+      (err) => err instanceof Error && err.name === "NuvolaAuthError" && err.status === 401
+    );
+
+    // Cross-plugin session cookie must be refused by the REST surface too.
+    const foreignCookie = makeSessionCookie({ plugin_slug: "not-this-plugin" });
+    const listRes = await briefingsGet(
+      new Request("http://localhost:3000/api/briefings", { headers: { cookie: foreignCookie } })
+    );
+    assert.equal(listRes.status, 401);
+  });
+
+  it("does not throw URIError on malformed '%' cookie values", () => {
+    assert.doesNotThrow(() => parseCookieHeader(`${NUVOLA_SESSION_COOKIE}=%zz; other=ok`, NUVOLA_SESSION_COOKIE));
+    assert.equal(parseCookieHeader(`${NUVOLA_SESSION_COOKIE}=%zz`, NUVOLA_SESSION_COOKIE), null);
+    assert.equal(parseCookieHeader("other=%zz", NUVOLA_SESSION_COOKIE), null);
+    // Well-formed cookies still decode normally.
+    const good = signNuvolaSessionToken(makeLaunchClaims(), TEST_SECRET);
+    assert.equal(parseCookieHeader(`${NUVOLA_SESSION_COOKIE}=${encodeURIComponent(good)}`, NUVOLA_SESSION_COOKIE), good);
   });
 });
