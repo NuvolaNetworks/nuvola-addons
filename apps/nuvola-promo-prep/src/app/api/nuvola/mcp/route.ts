@@ -161,6 +161,10 @@ export async function POST(request: Request): Promise<Response> {
     return rpcError(null, -32700, "Parse error: invalid JSON body", 400);
   }
 
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return rpcError(null, -32600, "Invalid Request: JSON body must be a JSON object", 400);
+  }
+
   const reqId = body.id ?? null;
 
   let mcpCtx;
@@ -221,6 +225,10 @@ export async function POST(request: Request): Promise<Response> {
 
     case "tools/call": {
       const params = body.params ?? {};
+      if (params.arguments !== undefined &&
+          (typeof params.arguments !== "object" || params.arguments === null || Array.isArray(params.arguments))) {
+        return rpcError(reqId, -32602, "Invalid params: 'arguments' must be a JSON object", 400);
+      }
       const toolName = typeof params.name === "string" ? params.name : "";
       const args =
         params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)

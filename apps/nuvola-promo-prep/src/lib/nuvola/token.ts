@@ -7,6 +7,26 @@ export const NUVOLA_SESSION_COOKIE = "nuvola_addon_session" as const;
 
 export const PLUGIN_SLUG = "nuvola-promo-prep" as const;
 
+/**
+ * A token whose `plugin_slug` claim is absent/empty is accepted (it defaults to
+ * this plugin). A token that DOES carry a `plugin_slug` must match this app's
+ * slug, otherwise it was minted for a different Nuvola app and is rejected with
+ * HTTP 401.
+ */
+function ensurePluginSlug(claims: { plugin_slug?: string }): void {
+  const raw = claims.plugin_slug;
+  if (raw === undefined || raw === null || raw === "") {
+    return;
+  }
+  if (typeof raw !== "string" || raw !== PLUGIN_SLUG) {
+    throw new NuvolaAuthError(
+      "Token plugin_slug does not match this app.",
+      401,
+      "plugin_slug_mismatch"
+    );
+  }
+}
+
 export interface NuvolaLaunchClaims {
   purpose: typeof NUVOLA_LAUNCH_PURPOSE;
   jti: string;
@@ -214,6 +234,7 @@ export function verifyHs256Jwt<T extends { purpose: string; iat: number; exp: nu
 
 export function verifyNuvolaLaunchToken(token: string, secret?: string, nowSec?: number): NuvolaLaunchClaims {
   const claims = verifyHs256Jwt<NuvolaLaunchClaims>(token, NUVOLA_LAUNCH_PURPOSE, secret, nowSec);
+  ensurePluginSlug(claims);
   const tenantId = extractTenantIdClaim(claims);
   const userId = claims.user_id ?? claims.sub ?? claims.member_id;
   if (!tenantId || !userId) {
@@ -238,6 +259,7 @@ export function verifyNuvolaLaunchToken(token: string, secret?: string, nowSec?:
 
 export function verifyNuvolaCallToken(token: string, secret?: string, nowSec?: number): NuvolaCallClaims {
   const claims = verifyHs256Jwt<NuvolaCallClaims>(token, NUVOLA_CALL_PURPOSE, secret, nowSec);
+  ensurePluginSlug(claims);
   const tenantId = extractTenantIdClaim(claims);
   const userId = claims.user_id ?? claims.sub ?? claims.member_id ?? `${tenantId}:agent`;
   if (!tenantId) {
@@ -285,6 +307,7 @@ export function signNuvolaSessionToken(
 
 export function verifyNuvolaSessionToken(token: string, secret?: string, nowSec?: number): NuvolaSessionClaims {
   const claims = verifyHs256Jwt<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, secret, nowSec);
+  ensurePluginSlug(claims);
   const tenantId = extractTenantIdClaim(claims);
   const userId = claims.user_id ?? claims.sub ?? claims.member_id;
   if (!userId || !tenantId) {
@@ -312,7 +335,14 @@ export function parseCookieHeader(cookieHeader: string | null, name: string): st
     if (eqIndex === -1) continue;
     const key = pair.slice(0, eqIndex).trim();
     if (key === name) {
-      return decodeURIComponent(pair.slice(eqIndex + 1).trim());
+      // A malformed percent-escape (e.g. a bare '%') makes decodeURIComponent
+      // throw URIError. Swallow it so a bad cookie never crashes request parsing.
+      const raw = pair.slice(eqIndex + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return null;

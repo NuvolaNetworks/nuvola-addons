@@ -35,9 +35,11 @@ import {
   NUVOLA_SESSION_PURPOSE,
   createNuvolaSessionToken,
   hasScopes,
+  parseCookieHeader,
   signNuvolaToken,
   verifyNuvolaCallToken,
   verifyNuvolaLaunchToken,
+  verifyNuvolaSessionToken,
 } from "../src/lib/nuvola/token.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -232,6 +234,37 @@ describe("Nuvola HS256 JWT protocol & SSO launch cookie exchange", () => {
     assert.equal(hasScopes(["courses.read"], ["courses.read", "member_data.write"]), false);
     assert.equal(hasScopes(["*"], ["courses.read", "member_data.write"]), true);
     assert.equal(NUVOLA_SESSION_PURPOSE, "nuvola:addon:session");
+  });
+
+  it("verifyNuvolaSessionToken rejects cross-plugin session slugs and parseCookieHeader tolerates malformed encodings", () => {
+    const foreignSession = signNuvolaToken(
+      {
+        purpose: NUVOLA_SESSION_PURPOSE,
+        plugin_slug: "nuvola-audit-pack",
+        academy_id: "classen-academy",
+        user_name: "Sgt. Jordan Ramirez",
+      },
+      { secret: TEST_SECRET, ttlSeconds: 300 }
+    );
+    const rejected = verifyNuvolaSessionToken(foreignSession, { secret: TEST_SECRET });
+    assert.equal(rejected.ok, false);
+    if (!rejected.ok) {
+      assert.equal(rejected.code, "plugin_slug_mismatch");
+    }
+
+    // parseCookieHeader must not throw on values with broken percent-encoding.
+    assert.doesNotThrow(() =>
+      parseCookieHeader("nuvola_addon_session=%E0%A4%A; other=ok")
+    );
+    // parseCookieHeader must not throw on values with broken percent-encoding
+    // and must still expose the other cookies.
+    assert.doesNotThrow(() =>
+      parseCookieHeader("nuvola_addon_session=%E0%A4%A; other=ok")
+    );
+    const cookies = parseCookieHeader("nuvola_addon_session=%E0%A4%A; other=ok");
+    assert.equal(cookies.other, "ok");
+    // A malformed cookie must never surface a decoded value that differs from the raw input.
+    assert.equal(cookies.nuvola_addon_session, "%E0%A4%A");
   });
 
   it("GET & POST /api/nuvola/launch exchanges launch JWT for HttpOnly session cookie verified by /api/nuvola/session", async () => {
@@ -748,6 +781,39 @@ describe("Scoped & Tenant-Isolated MCP JSON-RPC 2.0 endpoint (/api/nuvola/mcp)",
       )
     );
     assert.equal(wrongPurposeRes.status, 401);
+
+    // Non-object JSON body is rejected with HTTP 400 / JSON-RPC -32600.
+    const arrayBodyRes = await mcpPost(
+      makeJsonRequest(
+        "http://localhost:3000/api/nuvola/mcp",
+        "POST",
+        [1, 2, 3],
+        { Authorization: `Bearer ${makeCallToken(["courses.read"])}` }
+      )
+    );
+    assert.equal(arrayBodyRes.status, 400);
+    const arrayBodyJson = await arrayBodyRes.json();
+    assert.equal(arrayBodyJson.error.code, -32600);
+  });
+
+  it("rejects non-plain-object params.arguments with 400 / -32602", async () => {
+    const token = makeCallToken(["courses.read"]);
+    const res = await mcpPost(
+      makeJsonRequest(
+        "http://localhost:3000/api/nuvola/mcp",
+        "POST",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get_course_demand_radar", arguments: ["not", "an", "object"] },
+        },
+        { Authorization: `Bearer ${token}` }
+      )
+    );
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.error.code, -32602);
   });
 
   it("supports initialize, tools/list, and get_course_demand_radar with courses.read scope", async () => {
@@ -928,6 +994,32 @@ describe("Scoped & Tenant-Isolated MCP JSON-RPC 2.0 endpoint (/api/nuvola/mcp)",
 });
 
 describe("Course Studio & Human Approval Queue Sandbox REST APIs (/api/demand & /api/drafts)", () => {
+  it("enforces finite 0 < targetCeHours <= 200 on /api/drafts", async () => {
+    // targetCeHours must be a finite number in (0, 200].
+    for (const bad of [0, -3, 201, 1e9, "12"]) {
+      const res = await draftsPost(
+        makeJsonRequest(
+          "http://localhost:3000/api/drafts",
+          "POST",
+          { title: "Invalid CE Hours Course", targetCeHours: bad },
+          { cookie: makeSessionCookie() }
+        )
+      );
+      assert.equal(res.status, 400, `expected 400 for targetCeHours=${String(bad)}`);
+    }
+
+    // A valid value is accepted.
+    const okRes = await draftsPost(
+      makeJsonRequest(
+        "http://localhost:3000/api/drafts",
+        "POST",
+        { title: "Valid CE Hours Course", targetCeHours: 8 },
+        { cookie: makeSessionCookie() }
+      )
+    );
+    assert.equal(okRes.status, 201);
+  });
+
   it("builds a course from demand, enforces TCOLE checklist, and emits canonical 64-char SHA-256 receipt upon explicit instructor approval", async () => {
     const demRes = await demandGet(new Request("http://localhost:3000/api/demand"));
     assert.equal(demRes.status, 200);
