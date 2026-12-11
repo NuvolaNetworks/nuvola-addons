@@ -871,3 +871,53 @@ test("Bounded LRU+TTL eviction, (initial_draft, final_output) preference pairs, 
     }
   }
 });
+
+// --- ALB liveness probe (/up) and iframe-safe security headers ---
+import { GET as upGet, HEAD as upHead } from "../src/app/up/route.ts";
+import nextConfigDefault from "../next.config.ts";
+
+test("/up GET returns 200 plain-text 'ok' with no-store caching", async () => {
+  const res = await upGet();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.match(res.headers.get("content-type") ?? "", /text\/plain/i);
+  assert.match(res.headers.get("content-type") ?? "", /charset=utf-8/i);
+  assert.equal(await res.text(), "ok");
+});
+
+test("/up HEAD returns 200 with no-store caching and empty body", async () => {
+  const res = await upHead();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.match(res.headers.get("content-type") ?? "", /text\/plain/i);
+  assert.equal(await res.text(), "");
+});
+
+test("next.config.ts disables powered-by header and keeps standalone output", () => {
+  assert.equal(nextConfigDefault.output, "standalone");
+  assert.equal(nextConfigDefault.poweredByHeader, false);
+});
+
+test("next.config.ts security headers include iframe-safe CSP and avoid X-Frame-Options", async () => {
+  const headersFn = nextConfigDefault.headers;
+  assert.equal(typeof headersFn, "function", "headers() must be defined");
+  const rules = await headersFn();
+  assert.ok(Array.isArray(rules) && rules.length > 0, "headers() must return rules");
+  const all = rules[0];
+  assert.equal(all.source, "/:path*");
+  const byKey = new Map(all.headers.map((h) => [h.key, h.value]));
+  assert.equal(byKey.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(byKey.get("Referrer-Policy"), "strict-origin-when-cross-origin");
+  assert.equal(
+    byKey.get("Permissions-Policy"),
+    "camera=(), microphone=(), geolocation=()"
+  );
+  const csp = byKey.get("Content-Security-Policy") ?? "";
+  assert.match(csp, /frame-ancestors/);
+  assert.match(csp, /https:\/\/\*\.nuvolaacademy\.com/);
+  assert.match(csp, /https:\/\/\*\.amoslabs\.com/);
+  assert.ok(
+    !all.headers.some((h) => h.key.toLowerCase() === "x-frame-options"),
+    "X-Frame-Options must NOT be set (it would break Nuvola/AMOS iframe embedding)"
+  );
+});
