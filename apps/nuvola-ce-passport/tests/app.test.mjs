@@ -25,6 +25,8 @@ import {
   NUVOLA_LAUNCH_PURPOSE,
   NUVOLA_SESSION_COOKIE,
   NUVOLA_SESSION_PURPOSE,
+  NuvolaTokenError,
+  parseCookieValue,
   signNuvolaToken,
   verifyNuvolaCallToken,
   verifyNuvolaLaunchToken,
@@ -182,6 +184,7 @@ describe("Nuvola RFC 7519 HS256 JWT contract & SSO Launch", () => {
         purpose: NUVOLA_LAUNCH_PURPOSE,
         sub: "mem_100",
         member_name: "Det. Casey Brooks",
+        corporation_id: "acad_classen",
         scopes: ["members.read", "courses.read"],
       },
       { secret: TEST_SECRET }
@@ -215,6 +218,7 @@ describe("Nuvola RFC 7519 HS256 JWT contract & SSO Launch", () => {
       {
         purpose: NUVOLA_CALL_PURPOSE,
         sub: "mem_100",
+        corporation_id: "acad_classen",
         exp: Math.floor(Date.now() / 1000) - 600,
       },
       { secret: TEST_SECRET }
@@ -235,6 +239,7 @@ describe("Nuvola RFC 7519 HS256 JWT contract & SSO Launch", () => {
         badge_number: "TX-551200",
         agency_name: "Georgetown Police Department (TX)",
         academy_name: "Classen-Buck Law Enforcement Training",
+        corporation_id: "acad_classen",
         scopes: ["members.read", "courses.read", "compliance.read"],
       },
       { secret: TEST_SECRET }
@@ -921,6 +926,205 @@ describe("Wave 3 Cross-agency isolation, isolated sandbox LRU, preference pairs 
       } else {
         process.env.AMOS_PLATFORM_URL = prevPlatformUrl;
       }
+    }
+  });
+});
+
+describe("Nuvola hardening: tenant claims, plugin_slug, exp, return_url, cookies, JSON bodies", () => {
+  beforeEach(() => {
+    resetPassportStore();
+    clearEmittedEpisodes();
+  });
+
+  it("rejects launch/call/session tokens missing a tenant claim with MISSING_TENANT_CLAIM (401)", () => {
+    const noTenant = signNuvolaToken(
+      {
+        purpose: NUVOLA_LAUNCH_PURPOSE,
+        sub: "mem_no_tenant",
+        member_name: "No Tenant Ned",
+        scopes: ["members.read"],
+      },
+      { secret: TEST_SECRET }
+    );
+    assert.throws(
+      () => verifyNuvolaLaunchToken(noTenant, { secret: TEST_SECRET }),
+      (err) => {
+        assert.ok(err instanceof NuvolaTokenError);
+        assert.equal(err.code, "MISSING_TENANT_CLAIM");
+        assert.equal(err.status, 401);
+        return true;
+      }
+    );
+  });
+
+  it("POST /api/nuvola/launch returns 401 when the token omits corporation_id/academy_id/agency_id", async () => {
+    const noTenant = signNuvolaToken(
+      {
+        purpose: NUVOLA_LAUNCH_PURPOSE,
+        sub: "mem_no_tenant",
+        member_name: "No Tenant Ned",
+        scopes: ["members.read"],
+      },
+      { secret: TEST_SECRET }
+    );
+    const res = await launchPost(
+      makeJsonRequest("http://localhost:3000/api/nuvola/launch", "POST", {
+        token: noTenant,
+      })
+    );
+    assert.equal(res.status, 401);
+  });
+
+  it("rejects tokens stamped for another plugin_slug and stamps nuvola-ce-passport on session tokens", async () => {
+    const foreign = signNuvolaToken(
+      {
+        purpose: NUVOLA_CALL_PURPOSE,
+        sub: "mem_991",
+        member_id: "mem_officer_991",
+        corporation_id: "acad_classen",
+        plugin_slug: "some-other-plugin",
+        scopes: ["members.read"],
+      },
+      { secret: TEST_SECRET, expiresInSeconds: 300 }
+    );
+    const res = await mcpPost(
+      makeJsonRequest(
+        "http://localhost:3000/api/nuvola/mcp",
+        "POST",
+        { jsonrpc: "2.0", id: 1, method: "initialize" },
+        { Authorization: `Bearer ${foreign}` }
+      )
+    );
+    assert.equal(res.status, 401);
+    const rpc = await res.json();
+    assert.equal(rpc.error.code, -32001);
+
+    const okToken = makeCallToken(["members.read"]);
+    const okRes = await mcpPost(
+      makeJsonRequest(
+        "http://localhost:3000/api/nuvola/mcp",
+        "POST",
+        { jsonrpc: "2.0", id: 1, method: "initialize" },
+        { Authorization: `Bearer ${okToken}` }
+      )
+    );
+    assert.equal(okRes.status, 200);
+  });
+
+  it("rejects exp: NaN and exp: Infinity claims instead of accepting them", () => {
+    for (const badExp of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const token = signNuvolaToken(
+        {
+          purpose: NUVOLA_CALL_PURPOSE,
+          sub: "mem_exp_bad",
+          corporation_id: "acad_classen",
+          exp: badExp,
+          scopes: ["members.read"],
+        },
+        { secret: TEST_SECRET }
+      );
+      assert.throws(
+        () => verifyNuvolaCallToken(token, { secret: TEST_SECRET }),
+        (err) => {
+          assert.ok(err instanceof NuvolaTokenError);
+          assert.equal(err.code, "TOKEN_EXPIRED");
+          assert.equal(err.status, 401);
+          return true;
+        },
+        `exp ${String(badExp)} must be rejected`
+      );
+    }
+  });
+
+  it("sanitizes non-HTTPS or untrusted external return_url to the trusted addons fallback", async () => {
+    const untrusted = signNuvolaToken(
+      {
+        purpose: NUVOLA_LAUNCH_PURPOSE,
+        sub: "mem_ret",
+        member_id: "mem_ret",
+        member_name: "Rt. Urls",
+        corporation_id: "acad_classen",
+        return_url: "javascript:alert(1)",
+        scopes: ["members.read"],
+      },
+      { secret: TEST_SECRET }
+    );
+    const launchRes = await launchPost(
+      makeJsonRequest("http://localhost:3000/api/nuvola/launch", "POST", {
+        token: untrusted,
+      })
+    );
+    assert.equal(launchRes.status, 200);
+
+    const sessionCookie = extractCookiePair(launchRes, NUVOLA_SESSION_COOKIE).pair;
+    const sessionVal = decodeURIComponent(sessionCookie.split("=")[1]);
+    const verified = verifyNuvolaSessionToken(sessionVal, { secret: TEST_SECRET });
+    assert.equal(verified.returnUrl, "https://classen.nuvolaacademy.com/addons");
+
+    const trusted = signNuvolaToken(
+      {
+        purpose: NUVOLA_LAUNCH_PURPOSE,
+        sub: "mem_ret2",
+        member_id: "mem_ret2",
+        corporation_id: "acad_classen",
+        return_url: "https://amoslackabs.example.com/evil",
+        scopes: ["members.read"],
+      },
+      { secret: TEST_SECRET }
+    );
+    const verifiedTrusted = verifyNuvolaLaunchToken(trusted, { secret: TEST_SECRET });
+    assert.equal(verifiedTrusted.returnUrl, "https://classen.nuvolaacademy.com/addons");
+  });
+
+  it("parseCookieValue returns null for malformed '%' cookies instead of throwing URIError", () => {
+    assert.doesNotThrow(() => {
+      const value = parseCookieValue(
+        `nuvola_addon_session=%E0%A4%A; other=1`,
+        NUVOLA_SESSION_COOKIE
+      );
+      assert.equal(value, null);
+    });
+    const okValue = parseCookieValue(
+      `nuvola_addon_session=abc123`,
+      NUVOLA_SESSION_COOKIE
+    );
+    assert.equal(okValue, "abc123");
+  });
+
+  it("returns 400 (not 500) for null, primitive, and array JSON bodies on packets, approvals, and MCP", async () => {
+    const token = makeCallToken(["members.read", "courses.read"]);
+    const bearer = { Authorization: `Bearer ${token}` };
+    const badBodies = ["null", "42", "\"plain-string\"", "[1,2,3]"];
+
+    for (const rawBody of badBodies) {
+      const packetsRes = await packetsPost(
+        new Request("http://localhost:3000/api/packets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...bearer },
+          body: rawBody,
+        })
+      );
+      assert.equal(packetsRes.status, 400, `packets body ${rawBody} must 400`);
+
+      const approvalsRes = await approvalsPost(
+        new Request("http://localhost:3000/api/approvals", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...bearer },
+          body: rawBody,
+        })
+      );
+      assert.equal(approvalsRes.status, 400, `approvals body ${rawBody} must 400`);
+
+      const mcpRes = await mcpPost(
+        new Request("http://localhost:3000/api/nuvola/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...bearer },
+          body: rawBody,
+        })
+      );
+      assert.equal(mcpRes.status, 400, `mcp body ${rawBody} must 400`);
+      const rpcErr = await mcpRes.json();
+      assert.equal(rpcErr.error.code, -32600);
     }
   });
 });
