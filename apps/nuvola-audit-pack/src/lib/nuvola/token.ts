@@ -99,8 +99,11 @@ export const PLUGIN_SLUG = "nuvola-audit-pack" as const;
  * this app's slug; otherwise it was minted for a different Nuvola app and must
  * be rejected with HTTP 401 rather than silently trusted.
  */
-function ensurePluginSlug(result: TokenVerificationResult<NuvolaBaseClaims>): TokenVerificationResult<NuvolaBaseClaims> {
-  const raw = (result.claims as NuvolaBaseClaims).plugin_slug;
+function ensurePluginSlug<T extends NuvolaBaseClaims>(result: TokenVerificationResult<T>): TokenVerificationResult<T> {
+  if (!result.ok) {
+    return result;
+  }
+  const raw = result.claims.plugin_slug;
   if (raw === undefined || raw === null || raw === "") {
     return result;
   }

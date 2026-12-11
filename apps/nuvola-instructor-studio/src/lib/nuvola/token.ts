@@ -95,8 +95,11 @@ function base64UrlDecode(segment: string): Buffer | null {
  * slug, otherwise it was minted for a different Nuvola app and is rejected with
  * HTTP 401.
  */
-function ensurePluginSlug(result: TokenVerificationResult<NuvolaBaseClaims>): TokenVerificationResult<NuvolaBaseClaims> {
-  const raw = (result.claims as NuvolaBaseClaims).plugin_slug;
+function ensurePluginSlug<T extends NuvolaBaseClaims>(result: TokenVerificationResult<T>): TokenVerificationResult<T> {
+  if (!result.ok) {
+    return result;
+  }
+  const raw = result.claims.plugin_slug;
   if (raw === undefined || raw === null || raw === "") {
     return result;
   }
