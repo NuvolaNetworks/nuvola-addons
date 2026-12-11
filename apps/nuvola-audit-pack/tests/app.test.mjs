@@ -16,6 +16,7 @@ import {
   NUVOLA_SESSION_COOKIE,
   NUVOLA_SESSION_PURPOSE,
   hasScopes,
+  parseCookieHeader,
   signNuvolaToken,
   verifyNuvolaCallToken,
   verifyNuvolaLaunchToken,
@@ -186,6 +187,32 @@ test("Nuvola HS256 JWT contract: constants, signing, verification, and scope che
   assert.equal(hasScopes(["*"], ["members.read", "courses.read"]), true);
 });
 
+test("verifyNuvolaSessionToken rejects cross-plugin session slugs and parseCookieHeader tolerates malformed encodings", () => {
+  const foreignSession = signNuvolaToken({
+    purpose: NUVOLA_SESSION_PURPOSE,
+    plugin_slug: "nuvola-instructor-studio",
+    agency_id: "parmer-county-so",
+    user_id: "chief-001",
+    user_name: "Sheriff Randy Geries",
+    scopes: ["members.read"],
+  });
+  const rejected = verifyNuvolaSessionToken(foreignSession);
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.equal(rejected.code, "plugin_slug_mismatch");
+  }
+
+  // parseCookieHeader must not throw on values with broken percent-encoding
+  // and must still expose the other cookies.
+  assert.doesNotThrow(() =>
+    parseCookieHeader("nuvola_addon_session=%E0%A4%A; other=ok")
+  );
+  const cookies = parseCookieHeader("nuvola_addon_session=%E0%A4%A; other=ok");
+  assert.equal(cookies.other, "ok");
+  // A malformed cookie must never surface a decoded value that differs from the raw input.
+  assert.equal(cookies.nuvola_addon_session, "%E0%A4%A");
+});
+
 test("Nuvola SSO launch endpoint exchanges launch JWT for httpOnly session cookie and enforces strict Bearer 401", async () => {
   resetAuditStore();
   const launchJwt = signNuvolaToken({
@@ -258,6 +285,51 @@ test("MCP endpoint enforces Bearer HS256 auth, 403 scopes, and runs all 3 domain
     })
   );
   assert.equal(noAuthRes.status, 401);
+
+  // Non-object JSON body is rejected with HTTP 400 / JSON-RPC -32600,
+  // and non-object params.arguments with HTTP 400 / JSON-RPC -32602.
+  const arrayBodyToken = signNuvolaToken({
+    purpose: NUVOLA_CALL_PURPOSE,
+    academy_id: "acad-parmer",
+    agency_id: "parmer-county-so",
+    scopes: ["members.read"],
+  });
+  const arrayBodyRes = await mcpPost(
+    new Request("http://localhost:3000/api/nuvola/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${arrayBodyToken}`,
+      },
+      body: JSON.stringify([1, 2, 3]),
+    })
+  );
+  assert.equal(arrayBodyRes.status, 400);
+  assert.equal((await arrayBodyRes.json()).error.code, -32600);
+
+  const badArgsToken = signNuvolaToken({
+    purpose: NUVOLA_CALL_PURPOSE,
+    academy_id: "acad-parmer",
+    agency_id: "parmer-county-so",
+    scopes: ["members.read"],
+  });
+  const badArgsRes = await mcpPost(
+    new Request("http://localhost:3000/api/nuvola/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${badArgsToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "get_agency_compliance_summary", arguments: ["not", "an", "object"] },
+      }),
+    })
+  );
+  assert.equal(badArgsRes.status, 400);
+  assert.equal((await badArgsRes.json()).error.code, -32602);
 
   const limitedCallToken = signNuvolaToken({
     purpose: NUVOLA_CALL_PURPOSE,

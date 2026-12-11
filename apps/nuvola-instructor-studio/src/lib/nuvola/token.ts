@@ -89,6 +89,31 @@ function base64UrlDecode(segment: string): Buffer | null {
   }
 }
 
+/**
+ * A token whose `plugin_slug` claim is absent/empty is accepted (it defaults to
+ * this plugin). A token that DOES carry a `plugin_slug` must match this app's
+ * slug, otherwise it was minted for a different Nuvola app and is rejected with
+ * HTTP 401.
+ */
+function ensurePluginSlug<T extends NuvolaBaseClaims>(result: TokenVerificationResult<T>): TokenVerificationResult<T> {
+  if (!result.ok) {
+    return result;
+  }
+  const raw = result.claims.plugin_slug;
+  if (raw === undefined || raw === null || raw === "") {
+    return result;
+  }
+  if (typeof raw !== "string" || raw !== NUVOLA_PLUGIN_SLUG) {
+    return {
+      ok: false,
+      error: "Token plugin_slug does not match this app.",
+      code: "plugin_slug_mismatch",
+      status: 401,
+    };
+  }
+  return result;
+}
+
 export function getNuvolaSigningSecret(overrideSecret?: string): string {
   return (overrideSecret ?? process.env.NUVOLA_PLUGIN_SIGNING_SECRET ?? "").trim();
 }
@@ -325,6 +350,10 @@ export function verifyNuvolaLaunchToken(
   if (!result.ok) {
     return result;
   }
+  const slugCheck = ensurePluginSlug(result);
+  if (!slugCheck.ok) {
+    return slugCheck as TokenVerificationResult<NuvolaLaunchClaims>;
+  }
 
   const academyId = resolveCanonicalAcademyOrCorpId(
     result.claims as unknown as Record<string, unknown>
@@ -355,6 +384,10 @@ export function verifyNuvolaCallToken(
   const result = verifyHs256Token<NuvolaCallClaims>(token, NUVOLA_CALL_PURPOSE, options);
   if (!result.ok) {
     return result;
+  }
+  const slugCheck = ensurePluginSlug(result);
+  if (!slugCheck.ok) {
+    return slugCheck as TokenVerificationResult<NuvolaCallClaims>;
   }
 
   const academyId = resolveCanonicalAcademyOrCorpId(
@@ -464,7 +497,15 @@ export function verifyNuvolaSessionToken(
   token: string,
   options?: { secret?: string; nowSeconds?: number }
 ): TokenVerificationResult<NuvolaSessionClaims> {
-  return verifyHs256Token<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, options);
+  const result = verifyHs256Token<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, options);
+  if (!result.ok) {
+    return result;
+  }
+  const slugCheck = ensurePluginSlug(result);
+  if (!slugCheck.ok) {
+    return slugCheck as TokenVerificationResult<NuvolaSessionClaims>;
+  }
+  return { ok: true, claims: slugCheck.claims as NuvolaSessionClaims };
 }
 
 export function hasScopes(

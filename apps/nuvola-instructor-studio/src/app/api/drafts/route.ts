@@ -83,6 +83,21 @@ export async function POST(request: Request): Promise<Response> {
   const demandId = typeof body.demandId === "string" ? body.demandId.trim() : undefined;
   const title = typeof body.title === "string" ? body.title.trim() : undefined;
 
+  // targetCeHours is optional, but when present it must be a finite number in (0, 200].
+  if (
+    body.targetCeHours !== undefined &&
+    (typeof body.targetCeHours !== "number" ||
+      !Number.isFinite(body.targetCeHours) ||
+      body.targetCeHours <= 0 ||
+      body.targetCeHours > 200)
+  ) {
+    return jsonWithRuntime(
+      ctx,
+      { ok: false, error: "'targetCeHours' must be a finite number greater than 0 and at most 200." },
+      400
+    );
+  }
+
   if (!demandId && !title) {
     return jsonWithRuntime(
       ctx,
@@ -162,6 +177,22 @@ export async function PATCH(request: Request): Promise<Response> {
       : ctx.instructorName;
 
   const action = typeof body.action === "string" ? body.action : "update";
+
+  // Inline approval edits can also carry targetCeHours; apply the same bound.
+  if (
+    action !== "park_for_approval" &&
+    body.targetCeHours !== undefined &&
+    (typeof body.targetCeHours !== "number" ||
+      !Number.isFinite(body.targetCeHours) ||
+      body.targetCeHours <= 0 ||
+      body.targetCeHours > 200)
+  ) {
+    return jsonWithRuntime(
+      ctx,
+      { ok: false, error: "'targetCeHours' must be a finite number greater than 0 and at most 200." },
+      400
+    );
+  }
 
   if (action === "park_for_approval") {
     const result = parkDraftInApprovalQueue(ctx.partitionKey, id, {

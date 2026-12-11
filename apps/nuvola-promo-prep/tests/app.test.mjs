@@ -19,10 +19,12 @@ import {
   NUVOLA_CALL_PURPOSE,
   NUVOLA_LAUNCH_PURPOSE,
   NUVOLA_SESSION_COOKIE,
+  NUVOLA_SESSION_PURPOSE,
   hasScopes,
   signHs256Jwt,
   verifyNuvolaCallToken,
   verifyNuvolaLaunchToken,
+  verifyNuvolaSessionToken,
 } from "../src/lib/nuvola/token.ts";
 import {
   NUVOLA_SANDBOX_COOKIE,
@@ -166,6 +168,29 @@ test("HS256 JWT token utilities verify launch/call tokens and reject tampering, 
   assert.equal(hasScopes(["courses.read"], ["courses.read", "member_data.write"]), false);
 });
 
+test("verifyNuvolaSessionToken rejects cross-plugin session slugs", () => {
+  const now = Math.floor(Date.now() / 1000);
+  const foreignSession = signHs256Jwt(
+    {
+      purpose: NUVOLA_SESSION_PURPOSE,
+      plugin_slug: "nuvola-audit-pack",
+      corporation_id: 101,
+      user_id: 2569,
+      user_name: "Ofc. Elena Ramirez",
+      membership: "member_monthly",
+      access_source: "nuvola_addons",
+      granted_scopes: ["members.read"],
+      iat: now,
+      exp: now + 300,
+    },
+    TEST_SECRET
+  );
+  assert.throws(
+    () => verifyNuvolaSessionToken(foreignSession, TEST_SECRET),
+    /plugin_slug|slug/i
+  );
+});
+
 test("POST /api/nuvola/launch verifies HS256 launch JWT, sets HttpOnly session cookie, and GET /api/nuvola/session reads mode=authenticated", async () => {
   resetPromoStore();
   const token = makeLaunchToken();
@@ -225,6 +250,39 @@ test("POST /api/nuvola/mcp enforces Bearer auth, returns tools/list, rejects mis
     })
   );
   assert.equal(unauthRes.status, 401);
+
+  // Non-object JSON body is rejected with HTTP 400 / JSON-RPC -32600.
+  const arrayBodyRes = await mcpPOST(
+    new Request("http://localhost:3000/api/nuvola/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${makeCallToken()}`,
+      },
+      body: JSON.stringify([1, 2, 3]),
+    })
+  );
+  assert.equal(arrayBodyRes.status, 400);
+  assert.equal((await arrayBodyRes.json()).error.code, -32600);
+
+  // Non-plain-object params.arguments is rejected with HTTP 400 / JSON-RPC -32602.
+  const badArgsRes = await mcpPOST(
+    new Request("http://localhost:3000/api/nuvola/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${makeCallToken()}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "get_promo_readiness", arguments: ["not", "an", "object"] },
+      }),
+    })
+  );
+  assert.equal(badArgsRes.status, 400);
+  assert.equal((await badArgsRes.json()).error.code, -32602);
 
   const fullCallToken = makeCallToken();
 

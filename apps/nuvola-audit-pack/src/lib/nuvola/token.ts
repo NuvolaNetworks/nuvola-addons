@@ -91,6 +91,33 @@ export function extractTenantIdClaim(claims: Record<string, unknown>): string {
   return String(raw).trim();
 }
 
+export const PLUGIN_SLUG = "nuvola-audit-pack" as const;
+
+/**
+ * A token whose `plugin_slug` claim is absent is accepted as-is (it defaults to
+ * this plugin downstream). A token that DOES carry a `plugin_slug` must match
+ * this app's slug; otherwise it was minted for a different Nuvola app and must
+ * be rejected with HTTP 401 rather than silently trusted.
+ */
+function ensurePluginSlug<T extends NuvolaBaseClaims>(result: TokenVerificationResult<T>): TokenVerificationResult<T> {
+  if (!result.ok) {
+    return result;
+  }
+  const raw = result.claims.plugin_slug;
+  if (raw === undefined || raw === null || raw === "") {
+    return result;
+  }
+  if (typeof raw !== "string" || raw !== PLUGIN_SLUG) {
+    return {
+      ok: false,
+      error: "Token plugin_slug does not match this app.",
+      code: "plugin_slug_mismatch",
+      status: 401,
+    };
+  }
+  return result;
+}
+
 export function getNuvolaSigningSecret(overrideSecret?: string): string {
   return (overrideSecret ?? process.env.NUVOLA_PLUGIN_SIGNING_SECRET ?? "").trim();
 }
@@ -309,6 +336,10 @@ export function verifyNuvolaLaunchToken(
   if (!result.ok) {
     return result;
   }
+  const slugCheck = ensurePluginSlug(result);
+  if (!slugCheck.ok) {
+    return slugCheck as TokenVerificationResult<NuvolaLaunchClaims>;
+  }
 
   const tenantFromClaims = extractTenantIdClaim(result.claims);
   const academyId =
@@ -345,6 +376,10 @@ export function verifyNuvolaCallToken(
   const result = verifyHs256Token<NuvolaCallClaims>(token, NUVOLA_CALL_PURPOSE, options);
   if (!result.ok) {
     return result;
+  }
+  const slugCheck = ensurePluginSlug(result);
+  if (!slugCheck.ok) {
+    return slugCheck as TokenVerificationResult<NuvolaCallClaims>;
   }
 
   const tenantFromClaims = extractTenantIdClaim(result.claims);
@@ -458,7 +493,26 @@ export function verifyNuvolaSessionToken(
   token: string,
   options?: { secret?: string; nowSeconds?: number }
 ): TokenVerificationResult<NuvolaSessionClaims> {
-  return verifyHs256Token<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, options);
+  const result = verifyHs256Token<NuvolaSessionClaims>(token, NUVOLA_SESSION_PURPOSE, options);
+  if (!result.ok) {
+    return result;
+  }
+  // A session token is always minted for THIS app. Reject one that carries a
+  // different plugin_slug with HTTP 401; stamp the correct slug when absent.
+  const raw = (result.claims as NuvolaBaseClaims).plugin_slug;
+  if (raw === undefined || raw === null || raw === "") {
+    result.claims.plugin_slug = PLUGIN_SLUG;
+    return result;
+  }
+  if (typeof raw !== "string" || raw !== PLUGIN_SLUG) {
+    return {
+      ok: false,
+      error: "Session token plugin_slug does not match this app.",
+      code: "plugin_slug_mismatch",
+      status: 401,
+    };
+  }
+  return result;
 }
 
 export function hasScopes(
@@ -496,9 +550,16 @@ export function parseCookieHeader(cookieHeader: string | null): Record<string, s
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) {
-      cookies[key] = decodeURIComponent(val);
+    if (!key) continue;
+    // A malformed percent-escape (e.g. a bare '%') makes decodeURIComponent
+    // throw URIError. Swallow it so a bad cookie never crashes request parsing.
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(val);
+    } catch {
+      decoded = val;
     }
+    cookies[key] = decoded;
   }
   return cookies;
 }
